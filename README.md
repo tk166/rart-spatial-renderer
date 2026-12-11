@@ -1,5 +1,9 @@
 # rart-spatial
 
+> 📄 **文档不放在本仓**：架构、验收标准、排查记录统一在
+> `/Users/tkalpha/prj/261204-space-audio/doc/`（demo 工程）。
+> 本仓只放干净的代码；临时产物/数据集在 `/Users/tkalpha/prj/261208-sa-temp/`。
+
 **RART Spatial Audio** —— 实时房间声学 + HRTF 渲染、头追、3D 场景漫游。
 
 架构见 `rart-core/doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`。
