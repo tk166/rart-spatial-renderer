@@ -13,7 +13,11 @@ const BANDS: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
 
 #[test]
 fn our_renderer_per_band_levels() {
-    let dir = std::env::var("PROBE_BUNDLE").expect("设 PROBE_BUNDLE=<bundle_dir>");
+    // 没有产物就跳过（这是可选的人工探针，不该让默认 `cargo test` 失败）
+    let Ok(dir) = std::env::var("PROBE_BUNDLE") else {
+        println!("跳过：未设 PROBE_BUNDLE（用法：PROBE_BUNDLE=<bundle_dir> cargo test --test level_probe -- --nocapture）");
+        return;
+    };
     let b = Bundle::read(&dir).expect("读产物");
     let map = Map::parse(include_bytes!("assets/sadie2_d1_az30_el15.sahrf")).unwrap();
     let scene = Scene {

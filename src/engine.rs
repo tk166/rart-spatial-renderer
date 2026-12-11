@@ -20,6 +20,7 @@ use rart_core::bundle::Bundle;
 use rart_core::geom::early::{self, EarlyOpts, EarlyTap};
 use rart_core::geom::obj::MeshData;
 use rart_core::pose::math::Quat;
+use rart_core::render::directivity::Directivity;
 use rart_core::render::graph::{EngineConfig, Tap};
 use rart_core::render::late::{LateField, LateTail};
 use rart_core::render::spatial::{SpatialConfig, SpatialRenderer};
@@ -52,6 +53,8 @@ pub struct Diag {
     pub n_modal: usize,
     /// 模态/几何交叉频率
     pub f_x: f64,
+    /// 用到的声源指向性来源标签（`omni` = 未用指向性）
+    pub directivity: String,
 }
 
 impl BinauralEngine {
@@ -59,6 +62,19 @@ impl BinauralEngine {
     pub fn new(
         bundle: &Bundle, scene: &Scene, map: &Map, src_idx: usize,
         fs: f64, block: usize,
+    ) -> Result<Self, String> {
+        Self::new_with_source(bundle, scene, map, src_idx, fs, block,
+                              &Directivity::omni(), [1.0, 0.0, 0.0])
+    }
+
+    /// 带**声源指向性**的入口。
+    ///
+    /// `aim` 是声源朝向（世界系）。逐 tap 的增益按"声源发出该声音时的方向"取：
+    /// 直达 → 声源到听点；一阶反射 → 声源到**反射点**。
+    /// `[实测]` RS4 里忽略这一步会让反射/直达电平差 7.9 dB 量级（见 EVAL01 §10）。
+    pub fn new_with_source(
+        bundle: &Bundle, scene: &Scene, map: &Map, src_idx: usize,
+        fs: f64, block: usize, dir: &Directivity, aim: [f64; 3],
     ) -> Result<Self, String> {
         let src = scene.sources.get(src_idx)
             .ok_or_else(|| format!("场景里没有第 {src_idx} 个声源"))?;
@@ -117,7 +133,9 @@ impl BinauralEngine {
 
         // ── ③ 直达
         let r = dist(src.pos, dst);
-        let direct = Tap::monopole_dir(0.0, r, [gain; 6], unit(sub(src.pos, dst)), "direct");
+        let g_direct = dir.gain(unit(sub(src.pos, dst)), aim);
+        let direct = Tap::monopole_dir(0.0, r,
+            std::array::from_fn(|b| gain * g_direct[b]), unit(sub(src.pos, dst)), "direct");
 
         // ── ④ 一阶反射（镜像源法 + 遮挡），**只在建引擎时算一次**
         let groups = early::plane_groups(&mesh, 0.5, 1e-3);
@@ -125,8 +143,10 @@ impl BinauralEngine {
         let mut early_out = Vec::new();
         for t in &taps {
             let refl = absorber.reflect(t);
+            // ⭐ 指向性按「声源 → 反射点」取，不是按到达方向
+            let g_emit = dir.gain(unit(sub(t.point, src.pos)), aim);
             let mut amp = refl.specular;
-            for a in amp.iter_mut() { *a *= gain }
+            for b in 0..6 { amp[b] *= gain * g_emit[b] }
             early_out.push(tap_from_early(t, amp, dst));
         }
 
@@ -178,6 +198,7 @@ impl BinauralEngine {
                 warnings,
                 n_modal: modal_params.len(),
                 f_x,
+                directivity: dir.source.clone(),
             },
         })
     }
