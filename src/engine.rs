@@ -48,6 +48,10 @@ pub struct Diag {
     pub room_surface_m2: f64,
     /// 摆位可疑时的提醒（**不拦**：合法用法很多，比如故意把听者放在门口）
     pub warnings: Vec<String>,
+    /// 接上的模态（谐振器）个数
+    pub n_modal: usize,
+    /// 模态/几何交叉频率
+    pub f_x: f64,
 }
 
 impl BinauralEngine {
@@ -132,12 +136,27 @@ impl BinauralEngine {
             bands.len(),
         );
         let tail = LateTail::build(&late_field, t_pole, &bands);
+        // ── ⑤b **模态路**（低频谐振器组）
+        //
+        // `[为什么必须接]` 不接的话，我们的渲染只是"直达 + 一阶反射 + 噪声尾"，
+        // 而 RAC 吃的是同一份极点 ⇒ 两边比的不是同一件事，任何电平对比都无效。
+        //
+        // 映射（离散极点 → 谐振器）：
+        //   λ = |λ|·e^{jθ}（θ ∈ (0, π)）；s = ln(λ)/T
+        //   f_n = θ·fs/(2π)、σ = ln|λ|·fs、ζ = −σ / √(σ² + ω²)
+        // 增益 `g`：**本轮取 1/√n**（带内均分）。⚠️ `[未验证]` 真正的 g 应当来自残差，
+        // 而"残差→能量"的公式刚被 RAC 证伪（见 doc/M2.md §7）⇒ 先用均分，把"方向对不对"
+        // 单独隔出来看，别把两个未知数乘在一起。
+        let modal_params = modal_params_from_poles(&bundle.poles.modes, fs);
+        // 交叉频率：模态路管低频、几何路管中高频。`f_x = 1000 Hz` 是既有默认量级
+        // （`PLAN17 §1.4` 的判据带就在 f_x 两侧各 1/3 倍频程）。
+        let f_x = 1000.0;
 
         let cfg = EngineConfig {
             direct,
             early: early_out.clone(),
             diffuse: Vec::new(),
-            modal: None,
+            modal: if modal_params.is_empty() { None } else { Some((modal_params.clone(), f_x)) },
             crossfade_width_oct: 1.0 / 3.0,
             crossfade_power: true,
             tail: Some(tail),
@@ -157,6 +176,8 @@ impl BinauralEngine {
                 room_volume_m3: volume,
                 room_surface_m2: surface,
                 warnings,
+                n_modal: modal_params.len(),
+                f_x,
             },
         })
     }
@@ -165,6 +186,43 @@ impl BinauralEngine {
     pub fn render_block(&mut self, x: &[f32], q: Quat) -> (Vec<f32>, Vec<f32>) {
         self.renderer.process(x, q)
     }
+}
+
+/// 离散极点 → 谐振器参数 `(f_n, ζ, g)`。
+///
+/// 只取**共轭对的实部代表**（`left`/`right` 长度相同，极点按 T60 降序），
+/// 并**按带**各取最慢的那个（房间可闻衰减由它决定，见 doc/M2.md §3）。
+fn modal_params_from_poles(poles: &[rart_core::bundle::Mode], fs: f64) -> Vec<(f64, f64, f64)> {
+    use rart_core::room::absorption::N_BANDS;
+    let mut per_band: [Option<(f64, f64, f64)>; N_BANDS] = [None; N_BANDS];
+    let mut count = [0usize; N_BANDS];
+    for m in poles {
+        let b = (m.band as usize).saturating_sub(1);
+        if b >= N_BANDS { continue }
+        count[b] += 1;
+        if !(m.t60 > 0.0) || !m.t60.is_finite() { continue }
+        let lam = 10f64.powf(-6.0 / (m.t60 * fs)); // |λ| ← T60（poles_t60 的逆）
+        if !(lam > 0.0 && lam < 1.0) { continue }
+        // 角度：用带中心作谐振频率的初值（极点相位在 bundle 里没存，见待办）
+        let fc = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0][b];
+        let theta = 2.0 * std::f64::consts::PI * fc / fs;
+        let sigma = lam.ln() * fs;
+        let omega = theta * fs; // rad/s
+        let zeta = (-sigma / (sigma * sigma + omega * omega).sqrt()).clamp(1e-4, 0.9);
+        let keep = match per_band[b] {
+            None => true,
+            Some((_, _, t60_prev)) => m.t60 > t60_prev, // 取最慢
+        };
+        if keep { per_band[b] = Some((fc, zeta, m.t60)) }
+    }
+    let mut out = Vec::new();
+    for b in 0..N_BANDS {
+        if let Some((f, z, _)) = per_band[b] {
+            let g = 1.0 / (count[b].max(1) as f64).sqrt();
+            out.push((f, z, g));
+        }
+    }
+    out
 }
 
 fn tap_from_early(t: &EarlyTap, amp: [f64; 6], dst: [f64; 3]) -> Tap {
