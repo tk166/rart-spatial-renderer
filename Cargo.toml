@@ -1,0 +1,22 @@
+[package]
+name = "rart-spatial"
+version = "0.1.0"
+edition = "2021"
+description = "RART Spatial Audio —— 实时房间声学 + HRTF 渲染、头追、3D 场景漫游"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "rart-spatial"
+path = "src/main.rs"
+
+[dependencies]
+# ⚠️ path 依赖；等 rart-core 有远端后改 submodule + tag（PLAN21 §1.1）
+rart-core = { path = "../261211-rart-core", features = ["render", "hrtf", "pose", "runtime"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+# 实时播放（需要系统音频设备）。默认关：离线渲染不需要它，CI 也不需要。
+# ⚠️ 启用需 `cpal`；本轮未加，见 README「未做」。

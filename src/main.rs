@@ -1,0 +1,163 @@
+//! `rart-spatial` 命令行骨架。
+//!
+//! 目前只有**离线**路径（不需要音频设备，CI 可跑）。
+//! 实时播放与 3D 漫游见 `PLAN21 §4.4`（M4），本轮未接。
+
+use rart_spatial::wav::{read_wav, write_wav_16, Audio};
+use rart_spatial::{BinauralEngine, ReplayPose, Scene, StaticPose, PoseSource};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        Some("info") => cmd_info(&args),
+        Some("render") => cmd_render(&args),
+        Some("scene") => cmd_scene(),
+        _ => { usage(); 2 }
+    };
+    std::process::exit(code);
+}
+
+fn usage() {
+    eprintln!(
+        "rart-spatial —— 空间音频实时渲染（骨架）\n\
+         \n\
+         用法:\n\
+         \x20 rart-spatial info   <bundle_dir>\n\
+         \x20 rart-spatial scene            # 打印示例场景 JSON\n\
+         \x20 rart-spatial render --bundle <dir> --hrtf <x.sahrf> [--scene <scene.json>]\n\
+         \x20                      --in <in.wav> --out <out.wav> [--pose <poses.jsonl>]\n\
+         \x20                      [--yaw-deg <deg>] [--src 0]\n\
+         \n\
+         说明:\n\
+         \x20 本轮只有离线渲染（不接音频设备）。--pose 用 JSONL 回放头部姿态，\n\
+         \x20 不给则用 --yaw-deg（默认 0）的静止姿态。"
+    );
+}
+
+fn arg<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+fn cmd_scene() -> i32 {
+    println!("{}", Scene::default().to_json_pretty());
+    0
+}
+
+fn cmd_info(args: &[String]) -> i32 {
+    let Some(dir) = args.get(1) else { eprintln!("用法: rart-spatial info <bundle_dir>"); return 2 };
+    let b = match rart_core::bundle::Bundle::read(dir) {
+        Ok(b) => b,
+        Err(e) => { eprintln!("❌ 读产物失败: {e}"); return 1 }
+    };
+    let n_tri = b.geometry.num_triangles();
+    println!("=== {dir} ===");
+    println!("产物版本   v{}（生成者 {}）", b.manifest.version, b.manifest.generator);
+    println!("几何       {n_tri} 三角形 / {} patch", b.geometry.num_patches());
+    println!("表面积     {:.2} m²   体积 {:.2} m³", b.topology.surface_m2, b.topology.volume_m3);
+    println!("材质       {} 个：{}", b.materials.materials.len(),
+             b.materials.materials.keys().cloned().collect::<Vec<_>>().join(", "));
+    println!("极点       {} 个（{} 个带）", b.poles.modes.len(),
+             b.poles.modes.iter().map(|m| m.band).collect::<std::collections::BTreeSet<_>>().len());
+    let (t, _, n) = rart_core::render::late::pole_t60_bands(
+        &b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect::<Vec<_>>(), 6);
+    println!("逐带 T60    {}", (0..6).map(|i| if t[i].is_finite() { format!("{:.2}s/{}", t[i], n[i]) } else { "—".into() }).collect::<Vec<_>>().join(" "));
+    if !b.topology.normals_inward { println!("⚠️ 法向可能朝外（REF01：会让 T60 差几个数量级）") }
+    if b.topology.open_edges > 0 { println!("⚠️ {} 条开放边（会漏能量）", b.topology.open_edges) }
+    0
+}
+
+fn cmd_render(args: &[String]) -> i32 {
+    let (Some(bundle_dir), Some(hrtf), Some(inp), Some(outp)) =
+        (arg(args, "--bundle"), arg(args, "--hrtf"), arg(args, "--in"), arg(args, "--out"))
+    else {
+        eprintln!("用法: rart-spatial render --bundle <dir> --hrtf <x.sahrf> --in <in.wav> --out <out.wav>");
+        return 2;
+    };
+    let scene = match arg(args, "--scene") {
+        Some(p) => match Scene::from_json_file(p) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("❌ {e}"); return 1 }
+        },
+        None => Scene::default(),
+    };
+    let src_idx: usize = arg(args, "--src").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let yaw: f64 = arg(args, "--yaw-deg").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+
+    let b = match rart_core::bundle::Bundle::read(bundle_dir) {
+        Ok(b) => b,
+        Err(e) => { eprintln!("❌ 读产物失败: {e}"); return 1 }
+    };
+    let map = match rart_core::hrtf::Map::from_file(hrtf) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("❌ 读 HRTF 失败: {e}"); return 1 }
+    };
+    let input = match std::fs::read(inp) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("❌ 读 {inp} 失败: {e}"); return 1 }
+    };
+    let audio = match read_wav(&input) {
+        Ok(a) => a,
+        Err(e) => { eprintln!("❌ 解析 WAV 失败: {e}"); return 1 }
+    };
+    let fs = audio.fs;
+    let block = 128usize;
+
+    let mut eng = match BinauralEngine::new(&b, &scene, &map, src_idx, fs, block) {
+        Ok(e) => e,
+        Err(e) => { eprintln!("❌ 建引擎失败: {e}"); return 1 }
+    };
+    println!("=== 渲染 ===");
+    println!("声源 {} @ {:?} ⇒ 听者 {:?}", scene.sources[src_idx].name, scene.sources[src_idx].pos, scene.listener);
+    println!("平面组 {} / 一阶反射 {} 条 / 直达延迟 {:.2} ms",
+             eng.diag.n_groups, eng.diag.n_early, eng.diag.direct_delay_ms);
+    println!("逐带 Sabine T60 {:.2?} s", eng.diag.t60_sabine);
+    for w in &eng.diag.warnings { println!("⚠️ {w}") }
+
+    // 位姿：JSONL 回放 或 静止 yaw
+    let replay = match arg(args, "--pose") {
+        Some(p) => match ReplayPose::from_jsonl(p) {
+            Ok(r) => { println!("位姿回放 {} 帧 / {:.1} ms", r.n_frames(), r.duration_us() as f64 / 1e3); Some(r) },
+            Err(e) => { eprintln!("❌ {e}"); return 1 }
+        },
+        None => None,
+    };
+    let stat = StaticPose::yaw_deg(yaw);
+
+    let mono = audio.mono();
+    let mut l = Vec::with_capacity(mono.len());
+    let mut r = Vec::with_capacity(mono.len());
+    let mut t_us: u64 = 0;
+    let step_us = (block as f64 / fs * 1e6) as u64;
+    for chunk in mono.chunks(block) {
+        let mut x = chunk.to_vec();
+        x.resize(block, 0.0); // 最后一块补齐（BinauralConvolver 要求等长）
+        let q = match &replay {
+            Some(rp) => rp.at(t_us).q,
+            None => stat.at(t_us).q,
+        };
+        let (ol, or) = eng.render_block(&x, q);
+        l.extend_from_slice(&ol[..chunk.len()]);
+        r.extend_from_slice(&or[..chunk.len()]);
+        t_us += step_us;
+    }
+
+    let raw_peak = l.iter().chain(r.iter()).fold(0.0f32, |a, v| a.max(v.abs()));
+    // 16-bit PCM 会削波 ⇒ 超了就整体缩到 0.99，并**明确打印**缩了多少（不偷偷改电平）
+    let mut applied_db = 0.0f64;
+    if raw_peak > 0.99 {
+        let g = 0.99 / raw_peak;
+        applied_db = 20.0 * (g as f64).log10();
+        for v in l.iter_mut().chain(r.iter_mut()) { *v *= g }
+    }
+    let peak = l.iter().chain(r.iter()).fold(0.0f32, |a, v| a.max(v.abs()));
+    println!("输出 {:.2} s，峰值 {:.1} dBFS（原始 {:.1} dBFS{}）",
+             l.len() as f64 / fs, 20.0 * (peak.max(1e-9) as f64).log10(),
+             20.0 * (raw_peak.max(1e-9) as f64).log10(),
+             if applied_db != 0.0 { format!("，为防削波缩了 {applied_db:.1} dB") } else { String::new() });
+    println!("⚠️ 绝对电平口径未标定（源标定常数见 PLAN18 §15/§16），此处只保证不削波");
+    let out = Audio { fs, channels: vec![l, r] };
+    match write_wav_16(&out, std::path::Path::new(outp)) {
+        Ok(()) => { println!("已写入 {outp}"); 0 }
+        Err(e) => { eprintln!("❌ {e}"); 1 }
+    }
+}

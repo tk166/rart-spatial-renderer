@@ -1,0 +1,24 @@
+//! # RART Spatial Audio
+//!
+//! 实时房间声学 + HRTF 渲染 + 头追 + 3D 场景漫游。
+//! 架构见 `rart-core` 仓的 `doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`。
+//!
+//! # 现状（M3 骨架）
+//!
+//! | 能力 | 状态 |
+//! |---|---|
+//! | 产物 + 场景 → 双耳引擎（直达 + 一阶镜面 + 晚期尾）| ✅ `engine` |
+//! | 头追位姿源（静止 / JSONL 回放）| ✅ `pose`（真机 IMU 待接）|
+//! | 离线渲染（WAV 进 → 双耳 WAV 出）| ✅ `wav` + `render` 子命令 |
+//! | 实时播放（系统音频设备）| ❌ 未接（要 `cpal`，见 README）|
+//! | 3D 场景渲染（贴图 / 漫游）| ❌ 未做（`PLAN21 §4.4`，M4）|
+//! | 多声源同时渲染 | ❌ 骨架只渲染单声源（`engine` 已按 `src_idx` 参数化）|
+
+pub mod engine;
+pub mod pose;
+pub mod scene;
+pub mod wav;
+
+pub use engine::{BinauralEngine, Diag};
+pub use pose::{PoseFrame, PoseSource, ReplayPose, StaticPose};
+pub use scene::{Scene, Source};
