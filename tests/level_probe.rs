@@ -45,7 +45,7 @@ fn our_renderer_per_band_levels() {
 
     let mut e = [0.0f64; 6];
     for (band, fc) in BANDS.iter().enumerate() {
-        let x = rart_core::metrics::octave_filter(&mono, fs, *fc);
+        let x = rart_core::metrics::causal_octave_filter(&mono, fs, *fc);
         e[band] = x.iter().map(|v| v * v).sum();
     }
     println!("\n=== 我们渲染的逐带电平（相对 125 Hz, dB）===");
