@@ -35,6 +35,10 @@ fn box_bundle() -> Bundle {
     materials.insert("wall".to_string(), Material {
         absorption: vec![0.15, 0.15, 0.2, 0.25, 0.3, 0.35],
         scattering: vec![0.1; 6],
+        // `[2026-12-14]` 手写 `Material` 时漏了 `transmission_loss` ⇒ 本测试**编不过**。
+        // 它有 `#[serde(default)]`（从 JSON 读时自动补空），但 Rust 结构体字面量必须写全。
+        // ⚠️ 空 = 该材质**永不产生透射路径**（EVAL10 §2 的设计红线），所以这里填空是正确的。
+        transmission_loss: vec![],
     });
     Bundle {
         manifest: Manifest {
