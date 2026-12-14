@@ -192,10 +192,31 @@ impl BinauralEngine {
             .map(|m| (m.band as usize - 1, m.t60)).collect();
         let summary = rart_core::late::band_t60_summary(
             &pairs, convention.t60_summary(), None);
-        let t_pole: [f64; rart_core::room::absorption::N_BANDS] =
-            std::array::from_fn(|i| summary[i].t60);
-        let tail_method: Vec<&str> = summary.iter().map(|s| s.method.name()).collect();
-        let tail_acceptable = summary.iter().all(|s| s.acceptable());
+        // `[S1-B]` **产物自带 EDC 时优先用它**：极点只能在"最慢 / 调和平均"里挑，
+        // 而 ISO 的 T30 是 EDC 斜率 —— 两者不是同一个量（`PLAN22 §14.2`）。
+        // 没有 `band_summary`（旧产物）才退回极点口径，并在 `tail_method` 里如实标注。
+        let (t_pole, tail_method, tail_acceptable): (
+            [f64; rart_core::room::absorption::N_BANDS], Vec<&str>, bool) =
+            if bundle.poles.band_summary.is_empty() {
+                (
+                    std::array::from_fn(|i| summary[i].t60),
+                    summary.iter().map(|s| s.method.name()).collect(),
+                    summary.iter().all(|s| s.acceptable()),
+                )
+            } else {
+                const N: usize = rart_core::room::absorption::N_BANDS;
+                let n = N;
+                let t: [f64; N] = std::array::from_fn(|i| {
+                    bundle.poles.band_summary.get(i)
+                        .and_then(|s| s.t30_s).unwrap_or(f64::NAN)
+                });
+                let ok = bundle.poles.band_summary.iter()
+                    .take(n).all(|s| s.method == "edc" && !s.record_short && s.t30_s.is_some())
+                    && bundle.poles.band_summary.len() >= n;
+                let m: Vec<&str> = bundle.poles.band_summary.iter().take(n)
+                    .map(|s| if s.method == "edc" { "EDC" } else { "slowest-pole" }).collect();
+                (t, m, ok)
+            };
         let tail = LateTail::build(&late_field, t_pole, &bands);
         // ── ⑤b **模态路**（低频谐振器组）
         //

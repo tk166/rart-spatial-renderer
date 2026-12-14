@@ -56,7 +56,8 @@ fn box_bundle() -> Bundle {
             band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
             materials,
         },
-        poles: Poles { modes: vec![], modes_per_band: Default::default(), paths: None },
+        poles: Poles { modes: vec![], modes_per_band: Default::default(),
+                        band_summary: Vec::new(), paths: None },
         kernels: None,
         topology: Topology {
             open_edges: 0, nonmanifold_edges: 0, degenerate_triangles: 0,

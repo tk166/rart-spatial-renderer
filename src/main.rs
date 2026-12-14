@@ -58,9 +58,33 @@ fn cmd_info(args: &[String]) -> i32 {
              b.materials.materials.keys().cloned().collect::<Vec<_>>().join(", "));
     println!("极点       {} 个（{} 个带）", b.poles.modes.len(),
              b.poles.modes.iter().map(|m| m.band).collect::<std::collections::BTreeSet<_>>().len());
-    let (t, _, n) = rart_core::render::late::pole_t60_bands(
-        &b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect::<Vec<_>>(), 6);
-    println!("逐带 T60    {}", (0..6).map(|i| if t[i].is_finite() { format!("{:.2}s/{}", t[i], n[i]) } else { "—".into() }).collect::<Vec<_>>().join(" "));
+    // `[S1-B]` 产物里的 `band_summary`（EDC）优先；没有才退回极点口径。
+    // `[为什么]` `pole_t60_bands` 给的是**等权调和平均**（CR2 = 0.54 s），
+    // 与官方 1.345 s 差 −60 % —— 而报告/引擎都已经改用 EDC 了，
+    // 只有这里还印第三个数字，正是"同一份产物三个数"的老病。
+    if b.poles.band_summary.is_empty() {
+        let (t, _, n) = rart_core::render::late::pole_t60_bands(
+            &b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect::<Vec<_>>(), 6);
+        println!("逐带 T60    {}（⚠️ 极点调和平均，非 ISO 口径）",
+                 (0..6).map(|i| if t[i].is_finite() { format!("{:.2}s/{}", t[i], n[i]) } else { "—".into() })
+                     .collect::<Vec<_>>().join(" "));
+    } else {
+        let cells: Vec<String> = b.poles.band_summary.iter().map(|s| {
+            match s.t30_s {
+                Some(v) if !s.record_short => format!("{v:.2}s"),
+                Some(_) => format!("({:.2}s)", s.t30_s.unwrap_or(f64::NAN)), // 记录不足
+                None => "—".into(),
+            }
+        }).collect();
+        let methods: Vec<&str> = b.poles.band_summary.iter().map(|s| s.method.as_str()).collect();
+        println!("逐带 T30    {}", cells.join(" "));
+        println!("T30 口径    {methods:?}{}", if methods.iter().all(|m| *m == "edc") {
+            "（EDC，ISO 3382-1 同口径）"
+        } else { "（⚠️ 非 EDC，不可用于验收）" });
+        if b.poles.band_summary.iter().any(|s| s.record_short) {
+            println!("⚠️ 有的带记录不足（`H6` 闸），括号内数值不可测");
+        }
+    }
     if !b.topology.normals_inward { println!("⚠️ 法向可能朝外（REF01：会让 T60 差几个数量级）") }
     if b.topology.open_edges > 0 { println!("⚠️ {} 条开放边（会漏能量）", b.topology.open_edges) }
     0
