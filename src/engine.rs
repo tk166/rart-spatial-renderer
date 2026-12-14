@@ -53,6 +53,8 @@ pub struct Diag {
     pub n_modal: usize,
     /// 模态/几何交叉频率
     pub f_x: f64,
+    /// 模态路为何被关闭（`S0-D`）。空串 = 启用中。
+    pub modal_disabled_reason: String,
     /// 晚期尾 T60 实际用的汇总口径（`edc` / `slowest-pole` …），**必须能被读到**。
     pub t60_summary_method: String,
     /// 该口径能否用于验收（只有 `edc` 可以）。
@@ -91,20 +93,42 @@ impl BinauralEngine {
         let names: Vec<String> = bundle.materials.materials.keys().cloned().collect();
 
         // ── ② 吸声表 + 逐材质面积
+        //
+        // ⚠️⚠️ `[S0-D 修，2026-12-14]` **必须按频率对齐槽位，不许按下标硬塞**。
+        //
+        // `[实测]` 现存产物里有 **5 带**的（`[250,500,1000,2000,4000]`，如 `cr4v8_release`）。
+        // 按 `row[b] = coeffs[b]` 直接拷的话：
+        //   槽位 0（125 Hz）拿到 250 Hz 的 α、槽位 4（2 kHz）拿到 4 kHz 的 α、
+        //   **槽位 5（4 kHz）拿到 0.0 = 全反射**。
+        // 而 `StreamSplit` / `LateNoise` / `LateField` 全都硬编码 6 带
+        // ⇒ 整个分带器 / 晚期噪声带通 / 吸收面积**整体错位一个倍频程**。
+        let slot_centers = band_centers(bundle);
+        let src_centers: Vec<f64> = bundle.materials.band_centers_hz.clone();
+        let mut band_align_warnings: Vec<String> = Vec::new();
         let alpha: Vec<[f64; N_BANDS]> = names.iter().map(|n| {
             let m = &bundle.materials.materials[n];
-            let mut row = [0.0f64; N_BANDS];
-            for b in 0..N_BANDS {
-                row[b] = m.absorption.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            // fallback 用**该材质自身的均值**（不是 0！），并在下面记警告
+            let mean = if m.absorption.is_empty() { 0.0 } else {
+                m.absorption.iter().sum::<f64>() / m.absorption.len() as f64
+            };
+            let (row, hit, missing) = rart_core::room::absorption::align_to_octave_slots(
+                &src_centers, &m.absorption, &slot_centers, mean.clamp(0.0, 1.0));
+            if !missing.is_empty() {
+                band_align_warnings.push(format!(
+                    "材质 {n}：{} 个槽位无源数据（{:?}）⇒ 用该材质均值 {:.3} 填充（源 {} 带 {:?}）",
+                    missing.len(), missing, mean, src_centers.len(), src_centers));
+            } else {
+                let _ = hit;
             }
-            row
+            row.map(|v| v.clamp(0.0, 1.0))
         }).collect();
         let scatter: Vec<[f64; N_BANDS]> = names.iter().map(|n| {
             let m = &bundle.materials.materials[n];
-            let mut row = [0.0f64; N_BANDS];
-            for b in 0..N_BANDS { row[b] = m.scattering.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
-            row
+            let (row, _, _) = rart_core::room::absorption::align_to_octave_slots(
+                &src_centers, &m.scattering, &slot_centers, 0.0);
+            row.map(|v| v.clamp(0.0, 1.0))
         }).collect();
+        let mut warnings = band_align_warnings;
         let absorber = Absorber::new(names.clone(), alpha).with_scatter(scatter);
 
         let mut areas = vec![0.0f64; names.len()];
@@ -116,7 +140,7 @@ impl BinauralEngine {
             if mi < areas.len() { areas[mi] += a }
         }
         // 摆位体检：贴在墙上/在房间外时，一阶反射会大面积退化（不是 bug，但几乎肯定是摆错了）
-        let mut warnings = Vec::new();
+        // （`warnings` 已在上面的频段对齐段创建）
         let (lo, hi) = bbox(&mesh);
         for (label, p) in [("声源", src.pos), ("听者", dst)] {
             for k in 0..3 {
@@ -184,15 +208,44 @@ impl BinauralEngine {
         // 增益 `g`：**本轮取 1/√n**（带内均分）。⚠️ `[未验证]` 真正的 g 应当来自残差，
         // 而"残差→能量"的公式刚被 RAC 证伪（见 doc/M2.md §7）⇒ 先用均分，把"方向对不对"
         // 单独隔出来看，别把两个未知数乘在一起。
-        let modal_params = modal_params_from_poles(&bundle.poles.modes, fs);
-        // 交叉频率：模态路管低频、几何路管中高频。`f_x = 1000 Hz` 是既有默认量级
-        // （`PLAN17 §1.4` 的判据带就在 f_x 两侧各 1/3 倍频程）。
-        let f_x = 1000.0;
+        // ⛔⛔ `[S0-D，2026-12-14]` **模态路从生产断开**。
+        //
+        // # 为什么（`REV-F2`，外部评审指出 + 我逐条核实成立）
+        //
+        // 1. **物理范畴错**：`bundle.poles.modes` 是 **MoD-ART 的能量包络极点**
+        //    （`modart/mod.rs:1-12`：`E(z)=ΣR_m/(1−λ_m z⁻¹)`，跑在 2000 Hz 能量包络采样率上，
+        //    描述"各倍频程内声能量以什么速率衰减"）。
+        //    而 `fem::resonator::Biquad::mode` 是 **FEM 声压驻波**的二阶节
+        //    （描述 Schroeder 频率以下的**声压本征频率**）。
+        //    把前者塞进后者 ⇒ 在 250/500/1k Hz 上放几个 Q≈2000 的尖锐正弦振铃器。
+        // 2. **衰减率差 2 倍**：`engine.rs` 原来算 `σ = −13.8155/t60`，而 `Biquad` 里
+        //    振幅按 `e^{−σt}` 衰减 ⇒ **能量**按 `e^{−2σt}` ⇒ 实际 T60 **减半**
+        //    （对比 `late.rs` 的 `BandNoise` 正确写了 `2.0*tau`）。
+        // 3. **谐振频率是猜的**：`Mode` 里**没有**极点相位（`arpack.rs:202` 默认
+        //    `PoleRetain::RealPositive` ⇒ `Im(λ)≡0` ⇒ `arg(λ)≡0`），所以原来用**带中心**当
+        //    谐振频率。而这恰恰是 `PLAN22 §12.5` 说的"5 带产物下整体低一个倍频程"的来源。
+        // 4. **被偶然现象掩盖**：`ModalPath::process` 乘了 `×jω`（微分器，+6 dB/oct），
+        //    碰巧补上了与 RAC 对比时缺的低频倾斜 ⇒ 看起来"接对了"。
+        //
+        // # 什么时候恢复
+        //
+        // 只有在 `.sabundle` 增加**独立的 `fem_modes` 段**（真 FEM 特征模态：
+        // `fem::ModalBasis` → 频率 + ζ + 振型），且 `Convention` 明确它不属于 MoD-ART 之后。
+        // 在那之前 `EngineConfig.modal` **恒为 `None`**。
+        //
+        // ⚠️ `f_x` 仍要算出并报告（`crossover::suggest_crossover`），因为它是
+        // "该房间在哪个频率以下统计场不成立"的**物理事实**，与"我们有没有 FEM 模态"无关。
+        let f_x = rart_core::room::crossover::suggest_crossover(
+            volume, surface, summary[0].t60.max(0.1), 343.0).f_x.unwrap_or(f64::NAN);
+        let modal_params: Vec<(f64, f64, f64)> = Vec::new();
+        let modal_disabled_reason =
+            "MoD-ART 能量包络极点 ≠ FEM 声压驻波；需 .sabundle 的 fem_modes 段（S0-D）";
 
         let cfg = EngineConfig {
             direct,
             early: early_out.clone(),
             diffuse: Vec::new(),
+            // ⛔ 恒 None（见上方 S0-D 说明）
             modal: if modal_params.is_empty() { None } else { Some((modal_params.clone(), f_x)) },
             crossfade_width_oct: 1.0 / 3.0,
             crossfade_power: true,
@@ -215,6 +268,7 @@ impl BinauralEngine {
                 warnings,
                 n_modal: modal_params.len(),
                 f_x,
+                modal_disabled_reason: modal_disabled_reason.to_string(),
                 t60_summary_method: tail_method.join(","),
                 t60_acceptable: tail_acceptable,
                 directivity: dir.source.clone(),
@@ -228,42 +282,22 @@ impl BinauralEngine {
     }
 }
 
-/// 离散极点 → 谐振器参数 `(f_n, ζ, g)`。
-///
-/// 只取**共轭对的实部代表**（`left`/`right` 长度相同，极点按 T60 降序），
-/// 并**按带**各取最慢的那个（房间可闻衰减由它决定，见 doc/M2.md §3）。
-fn modal_params_from_poles(poles: &[rart_core::bundle::Mode], fs: f64) -> Vec<(f64, f64, f64)> {
-    use rart_core::room::absorption::N_BANDS;
-    let mut per_band: [Option<(f64, f64, f64)>; N_BANDS] = [None; N_BANDS];
-    let mut count = [0usize; N_BANDS];
-    for m in poles {
-        let b = (m.band as usize).saturating_sub(1);
-        if b >= N_BANDS { continue }
-        count[b] += 1;
-        if !(m.t60 > 0.0) || !m.t60.is_finite() { continue }
-        let lam = 10f64.powf(-6.0 / (m.t60 * fs)); // |λ| ← T60（poles_t60 的逆）
-        if !(lam > 0.0 && lam < 1.0) { continue }
-        // 角度：用带中心作谐振频率的初值（极点相位在 bundle 里没存，见待办）
-        let fc = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0][b];
-        let theta = 2.0 * std::f64::consts::PI * fc / fs;
-        let sigma = lam.ln() * fs;
-        let omega = theta * fs; // rad/s
-        let zeta = (-sigma / (sigma * sigma + omega * omega).sqrt()).clamp(1e-4, 0.9);
-        let keep = match per_band[b] {
-            None => true,
-            Some((_, _, t60_prev)) => m.t60 > t60_prev, // 取最慢
-        };
-        if keep { per_band[b] = Some((fc, zeta, m.t60)) }
-    }
-    let mut out = Vec::new();
-    for b in 0..N_BANDS {
-        if let Some((f, z, _)) = per_band[b] {
-            let g = 1.0 / (count[b].max(1) as f64).sqrt();
-            out.push((f, z, g));
-        }
-    }
-    out
-}
+// ⛔⛔ `[S0-D 删除，2026-12-14]` 这里曾是 `modal_params_from_poles`（约 35 行）。
+//
+// 它把 **MoD-ART 能量包络极点** 映射成 **FEM 声压谐振器参数**，三处都错：
+//
+// 1. **物理范畴**：能量包络衰减律（`E(z)=ΣR_m/(1−λ_m z⁻¹)`）≠ 声压驻波本征频率；
+// 2. **衰减率差 2 倍**：`σ=−13.8155/t60` 作用于**振幅** ⇒ 能量 T60 减半；
+// 3. **频率是猜的**：`Mode` 里没有极点相位（`arpack.rs:202` 默认 `RealPositive`
+//    ⇒ `Im(λ)≡0`），所以原来拿**带中心**当谐振频率 ⇒ 5 带产物下整体低一个倍频程。
+//
+// 它曾是"与 RAC 对比时低频倾斜看起来对了"的原因：`ModalPath::process` 乘了 `×jω`
+// （+6 dB/oct 微分器），碰巧补上了缺失的倾斜 —— 偶然现象掩盖了模型错配。
+//
+// **恢复条件**：`.sabundle` 增加独立 `fem_modes` 段（真 FEM 特征模态），
+// 且与 MoD-ART 的极点严格分开。在此之前 `EngineConfig.modal` 恒为 `None`。
+//
+// 保留这段注释而不是直接删干净，是因为"删了但没记录"会让下一个人重新写一遍同样的代码。
 
 fn tap_from_early(t: &EarlyTap, amp: [f64; 6], dst: [f64; 3]) -> Tap {
     // ⚠️ `EarlyTap::direction` 是「反射点 → 听点」（声波**传播**方向），
