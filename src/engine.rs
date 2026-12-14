@@ -53,6 +53,10 @@ pub struct Diag {
     pub n_modal: usize,
     /// 模态/几何交叉频率
     pub f_x: f64,
+    /// 晚期尾 T60 实际用的汇总口径（`edc` / `slowest-pole` …），**必须能被读到**。
+    pub t60_summary_method: String,
+    /// 该口径能否用于验收（只有 `edc` 可以）。
+    pub t60_acceptable: bool,
     /// 用到的声源指向性来源标签（`omni` = 未用指向性）
     pub directivity: String,
 }
@@ -76,6 +80,7 @@ impl BinauralEngine {
         bundle: &Bundle, scene: &Scene, map: &Map, src_idx: usize,
         fs: f64, block: usize, dir: &Directivity, aim: [f64; 3],
     ) -> Result<Self, String> {
+        let convention = rart_core::Convention::default();
         let src = scene.sources.get(src_idx)
             .ok_or_else(|| format!("场景里没有第 {src_idx} 个声源"))?;
         let dst = scene.listener;
@@ -150,11 +155,23 @@ impl BinauralEngine {
             early_out.push(tap_from_early(t, amp, dst));
         }
 
-        // ── ⑤ 晚期：T60 优先用极点，缺失时 LateTail 自动退回 Sabine
-        let (t_pole, _, _) = rart_core::render::late::pole_t60_bands(
-            &bundle.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect::<Vec<_>>(),
-            bands.len(),
-        );
+        // ── ⑤ 晚期：T60 用**统一口径**（`S0-C / C-L1`）
+        //
+        // ⚠️⚠️ `[2026-12-14 修]` 这里原来是 `let (t_pole, _, _) = pole_t60_bands(...)`，
+        // 取的是**元组第 1 项 = 等权调和平均** ⇒ CR2 上渲染出的晚期尾 T60 = **0.543 s**，
+        // 而官方是 1.345 s（**偏 −60 %**）。而同一份产物在 `report.rs` 里也是调和平均、
+        // 在模态路里却是"最慢"⇒ 三个数互不相同，却没有任何一处报错。
+        //
+        // 现在口径由 `Convention`（默认 ISO ⇒ EDC）决定；没有 EDC 数据时降级为
+        // `SlowestPole` 并在 `Diag` 里标注"不可验收"。
+        let pairs: Vec<(usize, f64)> = bundle.poles.modes.iter()
+            .map(|m| (m.band as usize - 1, m.t60)).collect();
+        let summary = rart_core::late::band_t60_summary(
+            &pairs, convention.t60_summary(), None);
+        let t_pole: [f64; rart_core::room::absorption::N_BANDS] =
+            std::array::from_fn(|i| summary[i].t60);
+        let tail_method: Vec<&str> = summary.iter().map(|s| s.method.name()).collect();
+        let tail_acceptable = summary.iter().all(|s| s.acceptable());
         let tail = LateTail::build(&late_field, t_pole, &bands);
         // ── ⑤b **模态路**（低频谐振器组）
         //
@@ -198,6 +215,8 @@ impl BinauralEngine {
                 warnings,
                 n_modal: modal_params.len(),
                 f_x,
+                t60_summary_method: tail_method.join(","),
+                t60_acceptable: tail_acceptable,
                 directivity: dir.source.clone(),
             },
         })
