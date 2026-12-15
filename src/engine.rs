@@ -102,32 +102,11 @@ impl BinauralEngine {
         //   **槽位 5（4 kHz）拿到 0.0 = 全反射**。
         // 而 `StreamSplit` / `LateNoise` / `LateField` 全都硬编码 6 带
         // ⇒ 整个分带器 / 晚期噪声带通 / 吸收面积**整体错位一个倍频程**。
-        let slot_centers = band_centers(bundle);
-        let src_centers: Vec<f64> = bundle.materials.band_centers_hz.clone();
-        let mut band_align_warnings: Vec<String> = Vec::new();
-        let alpha: Vec<[f64; N_BANDS]> = names.iter().map(|n| {
-            let m = &bundle.materials.materials[n];
-            // fallback 用**该材质自身的均值**（不是 0！），并在下面记警告
-            let mean = if m.absorption.is_empty() { 0.0 } else {
-                m.absorption.iter().sum::<f64>() / m.absorption.len() as f64
-            };
-            let (row, hit, missing) = rart_core::room::absorption::align_to_octave_slots(
-                &src_centers, &m.absorption, &slot_centers, mean.clamp(0.0, 1.0));
-            if !missing.is_empty() {
-                band_align_warnings.push(format!(
-                    "材质 {n}：{} 个槽位无源数据（{:?}）⇒ 用该材质均值 {:.3} 填充（源 {} 带 {:?}）",
-                    missing.len(), missing, mean, src_centers.len(), src_centers));
-            } else {
-                let _ = hit;
-            }
-            row.map(|v| v.clamp(0.0, 1.0))
-        }).collect();
-        let scatter: Vec<[f64; N_BANDS]> = names.iter().map(|n| {
-            let m = &bundle.materials.materials[n];
-            let (row, _, _) = rart_core::room::absorption::align_to_octave_slots(
-                &src_centers, &m.scattering, &slot_centers, 0.0);
-            row.map(|v| v.clamp(0.0, 1.0))
-        }).collect();
+        // ⚠️⚠️ `[2026-12-15 修，`PLAN22_4` 的 I1]` 槽位语义**必须**是标准 6 带常量。
+        // 旧代码用 `band_centers(bundle)`（会把 5 带产物变成 `[250,…,4000,4000]`），
+        // 导致槽位 0 拿到 250 Hz 的 α 且**零告警** ⇒ `S0-D` 在生产路径上被架空。
+        // 详见 [`align_bands`]。
+        let (alpha, scatter, band_align_warnings) = align_bands(bundle);
         let mut warnings = band_align_warnings;
         let absorber = Absorber::new(names.clone(), alpha).with_scatter(scatter);
 
@@ -158,7 +137,9 @@ impl BinauralEngine {
 
         let volume = bundle.topology.volume_m3;
         let late_field = LateField::new(volume, surface, &areas, &absorber, 343.0);
-        let bands = band_centers(bundle);
+        // ⚠️ 同上：`LateTail` 的逐带中心也必须是标准 6 带（`|P|² ∝ ω²`，各带差 32 倍）。
+        // 旧代码用 `band_centers(bundle)` ⇒ 5 带产物会把第 0 带当 250 Hz 滤波。
+        let bands = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
 
         // ── ③ 直达
         let r = dist(src.pos, dst);
@@ -344,10 +325,56 @@ fn mesh_from_bundle(b: &Bundle) -> Result<MeshData, String> {
     Ok(MeshData { verts, faces, mats, patches })
 }
 
-fn band_centers(b: &Bundle) -> [f64; N_BANDS] {
-    let mut out = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
-    for (i, v) in b.materials.band_centers_hz.iter().take(N_BANDS).enumerate() { out[i] = *v }
-    out
+/// 产物自报的带中心 —— **只许用于报告/校验，绝不许当作槽位语义**。
+///
+/// ⛔ `[`PLAN22_4` 的 I1]` 这个函数**不能**产出"槽位中心"：它会把任意带数的产物
+/// 前 N 格覆写到 6 格上（5 带 ⇒ `[250,500,1000,2000,4000,4000]`），从而让
+/// `align_to_octave_slots` 静默错配。槽位语义一律用
+/// [`rart_core::room::absorption::OCTAVE_CENTERS_HZ`]。
+///
+/// 保留它是因为 `Diag` 需要如实报告"产物到底声明了哪些带中心"（便于发现 5 带产物）。
+pub fn reported_band_centers(b: &Bundle) -> Vec<f64> {
+    b.materials.band_centers_hz.clone()
+}
+
+/// **按标准 6 带槽位对齐** 材质吸声 / 散射，返回 `(alpha, scatter, warnings)`。
+///
+/// # 契约（这是 `PLAN22_4` 的 I1 的修法本体）
+///
+/// * 槽位中心**永远**是 [`rart_core::room::absorption::OCTAVE_CENTERS_HZ`]，
+///   **与产物声明的带数无关**。产物里的 `band_centers_hz` 只进报告。
+/// * 某个槽位没有源数据 ⇒ 用**该材质自身的均值**填充（不是 0！`0` = 全反射，最坏），
+///   并在 `warnings` 里写一条**能定位到材质与槽位**的记录。
+///
+/// ⚠️ 旧实现用 `band_centers(bundle)` 当槽位中心，5 带产物会得到
+/// `[250,500,1000,2000,4000,4000]`：槽位 0 拿到 250 Hz 的 α、2 kHz 消失，
+/// 且 `missing` 为空 ⇒ **零告警**。这条 bug 让 `S0-D` 在生产路径上被完全架空。
+pub fn align_bands(b: &Bundle) -> (Vec<[f64; N_BANDS]>, Vec<[f64; N_BANDS]>, Vec<String>) {
+    let slot_centers = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
+    let src_centers: Vec<f64> = b.materials.band_centers_hz.clone();
+    let names: Vec<String> = b.materials.materials.keys().cloned().collect();
+    let mut warnings = Vec::new();
+    let alpha: Vec<[f64; N_BANDS]> = names.iter().map(|n| {
+        let m = &b.materials.materials[n];
+        let mean = if m.absorption.is_empty() { 0.0 } else {
+            m.absorption.iter().sum::<f64>() / m.absorption.len() as f64
+        };
+        let (row, _hit, missing) = rart_core::room::absorption::align_to_octave_slots(
+            &src_centers, &m.absorption, &slot_centers, mean.clamp(0.0, 1.0));
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "材质 {n}：{} 个槽位无源数据（{:?}）⇒ 用该材质均值 {:.3} 填充（源 {} 带 {:?}）",
+                missing.len(), missing, mean, src_centers.len(), src_centers));
+        }
+        row.map(|v| v.clamp(0.0, 1.0))
+    }).collect();
+    let scatter: Vec<[f64; N_BANDS]> = names.iter().map(|n| {
+        let m = &b.materials.materials[n];
+        let (row, _, _) = rart_core::room::absorption::align_to_octave_slots(
+            &src_centers, &m.scattering, &slot_centers, 0.0);
+        row.map(|v| v.clamp(0.0, 1.0))
+    }).collect();
+    (alpha, scatter, warnings)
 }
 
 /// 轴对齐包围盒。

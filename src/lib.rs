@@ -19,6 +19,6 @@ pub mod pose;
 pub mod scene;
 pub mod wav;
 
-pub use engine::{BinauralEngine, Diag};
+pub use engine::{align_bands, BinauralEngine, Diag};
 pub use pose::{PoseFrame, PoseSource, ReplayPose, StaticPose};
 pub use scene::{Scene, Source};

@@ -228,3 +228,78 @@ fn bundle_roundtrip_preserves_geometry() {
     assert_eq!(a.material_ids, z.material_ids, "material_ids 变了");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// `PLAN22_4` 的 I1（P0）：**5 带产物的频带对齐必须在生产路径上真的生效**
+//
+// 背景：`engine.rs` 曾用 `band_centers(bundle)` 当槽位中心，它先填默认 6 带、
+// 再用产物覆写前 N 格 ⇒ 5 带产物得到 `[250,500,1000,2000,4000,4000]`：
+// 槽位 0（下游当 125 Hz）拿到 250 Hz 的 α、2 kHz 消失、且 `missing` 为空 ⇒ 零告警。
+// 这三条判据分别钉住「槽位语义」「填充值」「告警可见」。
+// ══════════════════════════════════════════════════════════════════════════
+
+/// 把 `box_bundle()` 改成一份 **5 带**产物（250…4000 Hz），α 逐带单调递增便于定位。
+fn five_band_bundle() -> Bundle {
+    let mut b = box_bundle();
+    b.materials.band_centers_hz = vec![250.0, 500.0, 1000.0, 2000.0, 4000.0];
+    let m = b.materials.materials.get_mut("wall").unwrap();
+    m.absorption = vec![0.10, 0.20, 0.30, 0.40, 0.50];
+    m.scattering = vec![0.10, 0.20, 0.30, 0.40, 0.50];
+    b
+}
+
+/// **判据 1（槽位语义）**：5 带产物必须落到对应倍频程槽位。
+///
+/// `α = [0.10(250), 0.20(500), 0.30(1k), 0.40(2k), 0.50(4k)]` ⇒
+/// 槽位 1..5 应分别为 `0.10/0.20/0.30/0.40/0.50`，槽位 0（125 Hz）无源数据。
+#[test]
+fn five_band_aligns_onto_octave_slots() {
+    let b = five_band_bundle();
+    let (alpha, _scatter, _w) = rart_spatial::align_bands(&b);
+    let row = alpha[0];
+    println!("对齐后槽位 = {row:?}");
+    assert_eq!(row[1], 0.10, "槽位 1 应是 250 Hz 的 α");
+    assert_eq!(row[2], 0.20, "槽位 2 应是 500 Hz 的 α");
+    assert_eq!(row[3], 0.30, "槽位 3 应是 1000 Hz 的 α");
+    assert_eq!(row[4], 0.40, "槽位 4 应是 2000 Hz 的 α");
+    assert_eq!(row[5], 0.50, "槽位 5 应是 4000 Hz 的 α");
+}
+
+/// **判据 2（填充值）**：无源数据的槽位用**该材质均值**填，**不是 0**。
+///
+/// `0` = 全反射，是最坏的选择（会让 125 Hz 凭空多一面刚性墙）。
+#[test]
+fn missing_slot_uses_material_mean_not_zero() {
+    let b = five_band_bundle();
+    let (alpha, _s, _w) = rart_spatial::align_bands(&b);
+    let mean = (0.10 + 0.20 + 0.30 + 0.40 + 0.50) / 5.0;
+    assert!((alpha[0][0] - mean).abs() < 1e-12,
+            "槽位 0 应是该材质均值 {mean}，实际 {}", alpha[0][0]);
+    assert!(alpha[0][0] > 1e-6, "槽位 0 绝不许是 0（0 = 全反射）");
+}
+
+/// **判据 3（告警可见）**：5 带产物必须产出**非空** `warnings`，且能定位到槽位。
+///
+/// 这条是 I1 的核心：旧实现在这里给出 `missing = []` ⇒ **静默错配**。
+#[test]
+fn five_band_emits_warning() {
+    let b = five_band_bundle();
+    let (_a, _s, w) = rart_spatial::align_bands(&b);
+    println!("warnings = {w:?}");
+    assert!(!w.is_empty(), "5 带产物缺少 125 Hz ⇒ 必须有告警，实际为空");
+    assert!(w.iter().any(|s| s.contains("[0]")),
+            "告警必须指出哪个槽位缺数据（应含 [0]），实际 {w:?}");
+}
+
+/// **判据 4（恒等）**：6 带产物必须**逐位不变**（对齐是恒等变换）。
+///
+/// 否则"对齐"会悄悄改动正常产物的数值。
+#[test]
+fn six_band_align_is_identity() {
+    let b = box_bundle();
+    let (alpha, scatter, w) = rart_spatial::align_bands(&b);
+    let m = &b.materials.materials["wall"];
+    assert_eq!(alpha[0], m.absorption.as_slice(), "6 带吸声必须恒等");
+    assert_eq!(scatter[0], m.scattering.as_slice(), "6 带散射必须恒等");
+    assert!(w.is_empty(), "6 带产物不该有告警，实际 {w:?}");
+}
