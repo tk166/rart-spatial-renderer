@@ -526,8 +526,8 @@ pub mod cpal_out {
                 while !stop_prod.load(Ordering::Acquire) {
                     let t_us = start.elapsed().as_micros() as u64;
                     let yaw_deg = dps * (t_us as f64 * 1e-6);
-                    let h = yaw_deg.to_radians() * 0.5;
-                    let q = Quat::new(h.cos(), 0.0, h.sin(), 0.0);
+                    // 绕世界 +Z 轴水平旋转（对齐 rart_core::hrtf / pose::math 的 X前/Y左/Z上 坐标系）
+                    let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
                     let _ = pose_tx.try_push(PoseStamp { t_us, q });
                     std::thread::sleep(Duration::from_millis(2));
                 }

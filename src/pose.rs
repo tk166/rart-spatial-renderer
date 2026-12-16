@@ -27,9 +27,9 @@ pub trait PoseSource {
 pub struct StaticPose(pub Quat);
 
 impl StaticPose {
+    /// 水平偏航角（度），绕世界 `+Z` 轴旋转（与 `rart_core::pose::math` 和 `rart_core::hrtf` 的 `X前/Y左/Z上` 坐标系一致）。
     pub fn yaw_deg(deg: f64) -> Self {
-        let h = deg.to_radians() * 0.5;
-        Self(Quat::new(h.cos(), 0.0, h.sin(), 0.0))
+        Self(Quat::from_ypr_deg(deg, 0.0, 0.0))
     }
 }
 

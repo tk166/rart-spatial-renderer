@@ -35,13 +35,13 @@ fn scene_json_roundtrip() {
 }
 
 #[test]
-fn static_yaw_is_rotation_about_y() {
+fn static_yaw_is_rotation_about_z() {
     let p = StaticPose::yaw_deg(90.0);
     let f = p.at(0);
-    // 世界系 +x 经 yaw +90° 后应指向 −z（右手系、绕 +y）
+    // 与 rart_core::pose::math / hrtf 一致（X前 / Y左 / Z上）：yaw +90° 绕 +Z 把 +X 转到 +Y
     let v = f.q.rotate([1.0, 0.0, 0.0]);
     println!("yaw90 把 +x 转到 {:?}", v);
-    assert!((v[0]).abs() < 1e-9 && (v[2] + 1.0).abs() < 1e-9, "旋转方向不对: {v:?}");
+    assert!((v[0]).abs() < 1e-9 && (v[1] - 1.0).abs() < 1e-9 && v[2].abs() < 1e-9, "旋转方向不对: {v:?}");
 }
 
 #[test]

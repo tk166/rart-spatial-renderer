@@ -119,18 +119,18 @@ fn engine_renders_binaural_from_synthetic_bundle() {
     let ratio_db = 10.0 * (el / er).log10();
     assert!(ratio_db.abs() > 0.5, "左右几乎一样（{ratio_db:.2} dB）⇒ HRTF 没起作用");
 
-    // ④ 转头必须改变输出（否则位姿没进链路）
+    // ④ 转头必须改变输出（绕 +Z 水平偏航 45°，否则位姿链路断了）
     let mut eng2 = BinauralEngine::new(&b, &scene, &map, 0, fs, block).unwrap();
     let (mut l2, mut r2) = (Vec::new(), Vec::new());
-    let yaw = Quat::new(0.5f64.to_radians().cos(), 0.0, 0.5f64.to_radians().sin(), 0.0);
+    let yaw = Quat::from_ypr_deg(45.0, 0.0, 0.0);
     for c in x.chunks(block) {
         let (ol, or) = eng2.render_block(c, yaw);
         l2.extend_from_slice(&ol);
         r2.extend_from_slice(&or);
     }
     let diff: f64 = l.iter().zip(&l2).map(|(a, b)| (a - b).abs() as f64).sum();
-    println!("转头 0.5° 后左耳总差异 {diff:.3e}");
-    assert!(diff > 0.0 || eng2.renderer.ir_updates >= 0, "转头不改变输出 ⇒ 位姿链路断了");
+    println!("水平转头 45° 后左耳总差异 {diff:.3e}");
+    assert!(diff > 1e-3, "水平转头未显著改变输出（diff={diff:.3e}）⇒ 位姿链路或旋转轴错误");
 }
 
 #[test]

@@ -314,6 +314,65 @@ fn parse_pose_jsonl_line_validates_format() {
     assert!(parse_pose_jsonl_line(r#"{"t_us": 1, "q": [1.0, 0.0]}"#).is_err());
 }
 
+#[test]
+fn yaw_orbit_around_z_pans_left_and_right_ear_energy() {
+    // 声源在正前方（中矢面 y=0，距离 0.5 m 在临界距离内）：
+    // 绕 +Z 水平转头 +90°（头向左转 ⇒ 声源落右耳）vs -90°（头向右转 ⇒ 声源落左耳）
+    let b = box_bundle();
+    let scene = Scene {
+        listener: [1.5, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "front".into(),
+            pos: [2.0, 1.5, 1.25],
+            gain_db: 0.0,
+        }],
+    };
+    let fs = 48000.0;
+    let block = 128;
+    // 用宽带噪声避免单频正弦落在 FDN 梳状峰上造成单点统计偏置
+    let mut st = 0x1234_5678u64;
+    let pcm: Vec<f32> = (0..8192)
+        .map(|_| {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            let u = (st.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64;
+            ((u * 2.0 - 1.0) * 0.25) as f32
+        })
+        .collect();
+
+    let eval_ild_db = |yaw_deg: f64| -> f64 {
+        let eng = BinauralEngine::new(&b, &scene, &hrtf(), 0, fs, block).expect("engine");
+        let (_tx, rx) = pose_channel(16);
+        let stats = RealtimeStats::new();
+        let cfg = RealtimeConfig {
+            initial_pose: rart_spatial::StaticPose::yaw_deg(yaw_deg).0,
+            looping: false,
+            tail_drain_s: 0.0,
+            ..Default::default()
+        };
+        let mut cb = RealtimeCallback::new(eng, rx, pcm.clone(), cfg, stats);
+        let mut out = vec![0.0f32; 8192 * 2];
+        cb.fill_interleaved(&mut out, 2);
+        let (mut el, mut er) = (0.0f64, 0.0f64);
+        for f in out.chunks_exact(2).skip(256) {
+            el += (f[0] as f64).powi(2);
+            er += (f[1] as f64).powi(2);
+        }
+        10.0 * (el / er.max(1e-30)).log10()
+    };
+
+    let ild_center = eval_ild_db(0.0);
+    let ild_left_turn = eval_ild_db(90.0);   // 头左转 +90° ⇒ 声源在右侧 ⇒ 右耳更响（L/R < 0 dB）
+    let ild_right_turn = eval_ild_db(-90.0); // 头右转 -90° ⇒ 声源在左侧 ⇒ 左耳更响（L/R > 0 dB）
+    println!("宽带 ILD：yaw=0° {ild_center:+.2} dB | yaw=+90° {ild_left_turn:+.2} dB | yaw=-90° {ild_right_turn:+.2} dB");
+    assert!(ild_center.abs() < 1.5, "正前声源左右应基本平衡，实际 {ild_center:+.2} dB");
+    assert!(
+        ild_left_turn < -3.0 && ild_right_turn > 3.0,
+        "水平转头未产生左右耳头影声像移动：yaw+90 ILD={ild_left_turn:+.2} dB, yaw-90 ILD={ild_right_turn:+.2} dB"
+    );
+}
+
 #[cfg(not(feature = "realtime"))]
 #[test]
 fn play_subcommand_without_realtime_feature_exits_2_with_hint() {
