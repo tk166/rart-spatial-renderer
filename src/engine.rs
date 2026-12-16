@@ -137,14 +137,11 @@ impl BinauralEngine {
 
         let volume = bundle.topology.volume_m3;
         let late_field = LateField::new(volume, surface, &areas, &absorber, 343.0);
-        // ⚠️ 同上：`LateTail` 的逐带中心也必须是标准 6 带（`|P|² ∝ ω²`，各带差 32 倍）。
-        // 旧代码用 `band_centers(bundle)` ⇒ 5 带产物会把第 0 带当 250 Hz 滤波。
-        let bands = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
 
-        // ── ③ 直达
+        // ── ③ 直达（声压参考口径 p_1m = 1：1 m 自由场平直 0 dB，消除 Q=1 的 ω +6 dB/oct 倾斜与 +40 dB 过载）
         let r = dist(src.pos, dst);
         let g_direct = dir.gain(unit(sub(src.pos, dst)), aim);
-        let direct = Tap::monopole_dir(0.0, r,
+        let direct = Tap::pressure_dir(0.0, r,
             std::array::from_fn(|b| gain * g_direct[b]), unit(sub(src.pos, dst)), "direct");
 
         // ── ④ 一阶反射（镜像源法 + 遮挡），**只在建引擎时算一次**
@@ -161,13 +158,14 @@ impl BinauralEngine {
         }
 
         // ── ⑤ 晚期：T60 用**统一口径**并按频率对齐到标准 6 带槽位（`S0-C / S1-B / PLAN22_6 R-5`）
-        //
-        // ⚠️⚠️ `[PLAN22_6 R-5 修]` 旧代码把 `band_summary.get(i)` 和 `mode.band - 1`
-        // 直接按 `0..6` 下标硬塞进 6 带槽位 ⇒ 5 带产物（`[250,500,1000,2000,4000]`）的
-        // 晚期尾 T60 仍整体错位一个倍频程（125 Hz 槽位拿到 250 Hz T30、4 kHz 槽位拿到 NaN）。
-        // 现在统一走 [`align_band_t60`]，按频率中心映射到 `OCTAVE_CENTERS_HZ`。
+        // 电平采用与直达/早期同源的声压参考口径 `|H_late|² = 16π/A_b`（含声源 `gain²`），
+        // 临界距离 `r_c = √(A_b/16π)` 处严格保持直达与扩散能量 1:1 平衡。
         let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
-        let tail = LateTail::build(&late_field, t_pole, &bands);
+        let mut tail = LateTail::build_pressure(&late_field, t_pole);
+        let gain_sq = gain * gain;
+        for lsq in &mut tail.level_sq {
+            *lsq *= gain_sq;
+        }
         // ── ⑤b **模态路**（低频谐振器组）
         //
         // `[为什么必须接]` 不接的话，我们的渲染只是"直达 + 一阶反射 + 噪声尾"，
@@ -281,7 +279,7 @@ fn tap_from_early(t: &EarlyTap, amp: [f64; 6], dst: [f64; 3]) -> Tap {
     // 而 `Tap::direction` 要的是「听点 → 镜像源」（HRTF 查询方向）⇒ **取反**。
     // 弄反的后果：左右声像镜像（听上去"反了但说不出哪不对"），而且不会报错。
     let d = unit(sub(t.point, dst));
-    Tap::monopole_dir(t.delay, (t.d1 + t.d2).max(1e-6), amp, d, format!("early:{}", t.material))
+    Tap::pressure_dir(t.delay, (t.d1 + t.d2).max(1e-6), amp, d, format!("early:{}", t.material))
 }
 
 fn mesh_from_bundle(b: &Bundle) -> Result<MeshData, String> {
