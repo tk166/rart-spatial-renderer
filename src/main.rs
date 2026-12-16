@@ -150,16 +150,21 @@ fn cmd_render(args: &[String]) -> i32 {
     let mono = audio.mono();
     let mut l = Vec::with_capacity(mono.len());
     let mut r = Vec::with_capacity(mono.len());
+    let mut x_buf = vec![0.0f32; block];
+    let mut ol = vec![0.0f32; block];
+    let mut or = vec![0.0f32; block];
     let mut t_us: u64 = 0;
     let step_us = (block as f64 / fs * 1e6) as u64;
     for chunk in mono.chunks(block) {
-        let mut x = chunk.to_vec();
-        x.resize(block, 0.0); // 最后一块补齐（BinauralConvolver 要求等长）
+        x_buf[..chunk.len()].copy_from_slice(chunk);
+        if chunk.len() < block {
+            x_buf[chunk.len()..].fill(0.0); // 最后一块补齐（BinauralConvolver 要求等长）
+        }
         let q = match &replay {
             Some(rp) => rp.at(t_us).q,
             None => stat.at(t_us).q,
         };
-        let (ol, or) = eng.render_block(&x, q);
+        eng.render_block_into(&x_buf, q, &mut ol, &mut or);
         l.extend_from_slice(&ol[..chunk.len()]);
         r.extend_from_slice(&or[..chunk.len()]);
         t_us += step_us;

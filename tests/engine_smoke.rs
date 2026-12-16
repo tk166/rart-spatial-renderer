@@ -303,3 +303,55 @@ fn six_band_align_is_identity() {
     assert_eq!(scatter[0], m.scattering.as_slice(), "6 带散射必须恒等");
     assert!(w.is_empty(), "6 带产物不该有告警，实际 {w:?}");
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// `PLAN22_6` 的 R-5：**5 带产物的晚期尾 T60（band_summary & modes）也必须按频率对齐**
+// ══════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn five_band_summary_aligns_late_t60() {
+    use rart_core::bundle::BandSummary;
+    let mut b = five_band_bundle();
+    let freqs = [250.0, 500.0, 1000.0, 2000.0, 4000.0];
+    let t30s = [1.2, 1.4, 1.6, 1.8, 2.0];
+    b.poles.band_summary = freqs.iter().zip(t30s.iter()).map(|(&f, &t)| BandSummary {
+        band_hz: f,
+        method: "edc".into(),
+        count: 4,
+        t30_s: Some(t),
+        t20_s: Some(t),
+        edt_s: None,
+        fit_rms_db: Some(0.1),
+        record_short: false,
+        tail_db: Some(-60.0),
+    }).collect();
+
+    let (t, methods, ok) = rart_spatial::align_band_t60(&b, rart_core::Convention::default());
+    assert!(t[0].is_nan(), "5 带缺 125 Hz ⇒ 槽位 0 应为 NaN（退回 Sabine），实际 {}", t[0]);
+    for i in 0..5 {
+        assert_eq!(t[i + 1], t30s[i], "槽位 {} 应拿到 {} Hz 的 T30", i + 1, freqs[i]);
+        assert_eq!(methods[i + 1], "EDC");
+    }
+    assert_eq!(methods[0], "fallback-sabine");
+    assert!(!ok, "缺 125 Hz 的 5 带产物不该标为全 6 带可验收");
+}
+
+#[test]
+fn five_band_modes_align_late_t60() {
+    use rart_core::bundle::Mode;
+    let mut b = five_band_bundle();
+    b.poles.band_summary.clear();
+    let t60s = [1.2, 1.4, 1.6, 1.8, 2.0];
+    b.poles.modes = t60s.iter().enumerate().map(|(i, &t)| Mode {
+        band: (i + 1) as u32,
+        t60: t,
+        left: vec![1.0],
+        right: vec![1.0],
+    }).collect();
+
+    let (t, _methods, _ok) = rart_spatial::align_band_t60(&b, rart_core::Convention::default());
+    assert!(t[0].is_nan(), "5 带 modes 缺 125 Hz ⇒ 槽位 0 应为 NaN，实际 {}", t[0]);
+    for i in 0..5 {
+        assert!((t[i + 1] - t60s[i]).abs() < 1e-12, "槽位 {} 应为 {}", i + 1, t60s[i]);
+    }
+}

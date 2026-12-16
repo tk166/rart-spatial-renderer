@@ -160,44 +160,13 @@ impl BinauralEngine {
             early_out.push(tap_from_early(t, amp, dst));
         }
 
-        // ── ⑤ 晚期：T60 用**统一口径**（`S0-C / C-L1`）
+        // ── ⑤ 晚期：T60 用**统一口径**并按频率对齐到标准 6 带槽位（`S0-C / S1-B / PLAN22_6 R-5`）
         //
-        // ⚠️⚠️ `[2026-12-14 修]` 这里原来是 `let (t_pole, _, _) = pole_t60_bands(...)`，
-        // 取的是**元组第 1 项 = 等权调和平均** ⇒ CR2 上渲染出的晚期尾 T60 = **0.543 s**，
-        // 而官方是 1.345 s（**偏 −60 %**）。而同一份产物在 `report.rs` 里也是调和平均、
-        // 在模态路里却是"最慢"⇒ 三个数互不相同，却没有任何一处报错。
-        //
-        // 现在口径由 `Convention`（默认 ISO ⇒ EDC）决定；没有 EDC 数据时降级为
-        // `SlowestPole` 并在 `Diag` 里标注"不可验收"。
-        let pairs: Vec<(usize, f64)> = bundle.poles.modes.iter()
-            .map(|m| (m.band as usize - 1, m.t60)).collect();
-        let summary = rart_core::late::band_t60_summary(
-            &pairs, convention.t60_summary(), None);
-        // `[S1-B]` **产物自带 EDC 时优先用它**：极点只能在"最慢 / 调和平均"里挑，
-        // 而 ISO 的 T30 是 EDC 斜率 —— 两者不是同一个量（`PLAN22 §14.2`）。
-        // 没有 `band_summary`（旧产物）才退回极点口径，并在 `tail_method` 里如实标注。
-        let (t_pole, tail_method, tail_acceptable): (
-            [f64; rart_core::room::absorption::N_BANDS], Vec<&str>, bool) =
-            if bundle.poles.band_summary.is_empty() {
-                (
-                    std::array::from_fn(|i| summary[i].t60),
-                    summary.iter().map(|s| s.method.name()).collect(),
-                    summary.iter().all(|s| s.acceptable()),
-                )
-            } else {
-                const N: usize = rart_core::room::absorption::N_BANDS;
-                let n = N;
-                let t: [f64; N] = std::array::from_fn(|i| {
-                    bundle.poles.band_summary.get(i)
-                        .and_then(|s| s.t30_s).unwrap_or(f64::NAN)
-                });
-                let ok = bundle.poles.band_summary.iter()
-                    .take(n).all(|s| s.method == "edc" && !s.record_short && s.t30_s.is_some())
-                    && bundle.poles.band_summary.len() >= n;
-                let m: Vec<&str> = bundle.poles.band_summary.iter().take(n)
-                    .map(|s| if s.method == "edc" { "EDC" } else { "slowest-pole" }).collect();
-                (t, m, ok)
-            };
+        // ⚠️⚠️ `[PLAN22_6 R-5 修]` 旧代码把 `band_summary.get(i)` 和 `mode.band - 1`
+        // 直接按 `0..6` 下标硬塞进 6 带槽位 ⇒ 5 带产物（`[250,500,1000,2000,4000]`）的
+        // 晚期尾 T60 仍整体错位一个倍频程（125 Hz 槽位拿到 250 Hz T30、4 kHz 槽位拿到 NaN）。
+        // 现在统一走 [`align_band_t60`]，按频率中心映射到 `OCTAVE_CENTERS_HZ`。
+        let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
         let tail = LateTail::build(&late_field, t_pole, &bands);
         // ── ⑤b **模态路**（低频谐振器组）
         //
@@ -237,8 +206,9 @@ impl BinauralEngine {
         //
         // ⚠️ `f_x` 仍要算出并报告（`crossover::suggest_crossover`），因为它是
         // "该房间在哪个频率以下统计场不成立"的**物理事实**，与"我们有没有 FEM 模态"无关。
+        let t60_lf = if t_pole[0].is_finite() { t_pole[0] } else { late_field.t60[0] };
         let f_x = rart_core::room::crossover::suggest_crossover(
-            volume, surface, summary[0].t60.max(0.1), 343.0).f_x.unwrap_or(f64::NAN);
+            volume, surface, t60_lf.max(0.1), 343.0).f_x.unwrap_or(f64::NAN);
         let modal_params: Vec<(f64, f64, f64)> = Vec::new();
         let modal_disabled_reason =
             "MoD-ART 能量包络极点 ≠ FEM 声压驻波；需 .sabundle 的 fem_modes 段（S0-D）";
@@ -278,7 +248,12 @@ impl BinauralEngine {
         })
     }
 
-    /// 渲染一块（`x.len() == block`），`q` = 头部位姿（世界系）。
+    /// **零堆分配**渲染一块（`x.len() == out_l.len() == out_r.len() == block`），`q` = 头部位姿（世界系）。
+    pub fn render_block_into(&mut self, x: &[f32], q: Quat, out_l: &mut [f32], out_r: &mut [f32]) {
+        self.renderer.process_into(x, q, out_l, out_r);
+    }
+
+    /// 渲染一块（`x.len() == block`），`q` = 头部位姿（世界系；兼容旧接口，热路径请用 [`Self::render_block_into`]）。
     pub fn render_block(&mut self, x: &[f32], q: Quat) -> (Vec<f32>, Vec<f32>) {
         self.renderer.process(x, q)
     }
@@ -375,6 +350,71 @@ pub fn align_bands(b: &Bundle) -> (Vec<[f64; N_BANDS]>, Vec<[f64; N_BANDS]>, Vec
         row.map(|v| v.clamp(0.0, 1.0))
     }).collect();
     (alpha, scatter, warnings)
+}
+
+/// 将给定频率（Hz）映射到 [`rart_core::room::absorption::OCTAVE_CENTERS_HZ`] 的槽位下标。
+/// 与 `align_to_octave_slots` 使用同一半倍频程（`log2` 距离 `≤ 0.5`）判据。
+fn octave_slot_for_hz(fc_hz: f64) -> Option<usize> {
+    if !fc_hz.is_finite() || fc_hz <= 0.0 { return None }
+    let slots = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
+    let mut best: Option<(usize, f64)> = None;
+    for (i, &fs) in slots.iter().enumerate() {
+        let d = (fs / fc_hz).log2().abs();
+        if best.map_or(true, |(_, bd)| d < bd) { best = Some((i, d)) }
+    }
+    match best {
+        Some((i, d)) if d <= 0.5 => Some(i),
+        _ => None,
+    }
+}
+
+/// **按标准 6 带槽位对齐** 产物的晚期尾 T60（`band_summary` 优先，缺失时退回 `poles.modes`）。
+///
+/// 返回 `(t60[6], 各槽位口径标签, 是否全带可验收)`；无源数据的槽位填 `f64::NAN`
+/// （下游 `LateTail::build` 会对该槽位退回 Sabine，不会错位拿相邻频段的 T60）。
+pub fn align_band_t60(
+    b: &Bundle,
+    convention: rart_core::Convention,
+) -> ([f64; N_BANDS], Vec<&'static str>, bool) {
+    if !b.poles.band_summary.is_empty() {
+        let mut t = [f64::NAN; N_BANDS];
+        let mut methods = vec!["fallback-sabine"; N_BANDS];
+        let mut slot_ok = [false; N_BANDS];
+        let mut best_dist = [f64::INFINITY; N_BANDS];
+        let slots = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
+
+        for s in &b.poles.band_summary {
+            let Some(slot) = octave_slot_for_hz(s.band_hz) else { continue };
+            let dist = (slots[slot] / s.band_hz).log2().abs();
+            if dist < best_dist[slot] {
+                best_dist[slot] = dist;
+                t[slot] = s.t30_s.unwrap_or(f64::NAN);
+                methods[slot] = if s.method == "edc" { "EDC" } else { "slowest-pole" };
+                slot_ok[slot] = s.method == "edc" && !s.record_short && s.t30_s.is_some();
+            }
+        }
+        let ok = slot_ok.iter().all(|&v| v);
+        (t, methods, ok)
+    } else {
+        let src_centers = &b.materials.band_centers_hz;
+        let pairs: Vec<(usize, f64)> = b.poles.modes.iter().filter_map(|m| {
+            let raw_idx = (m.band as usize).checked_sub(1)?;
+            let slot = if let Some(&fc) = src_centers.get(raw_idx) {
+                octave_slot_for_hz(fc)?
+            } else if raw_idx < N_BANDS {
+                raw_idx
+            } else {
+                return None;
+            };
+            Some((slot, m.t60))
+        }).collect();
+        let summary = rart_core::late::band_t60_summary(&pairs, convention.t60_summary(), None);
+        (
+            std::array::from_fn(|i| summary[i].t60),
+            summary.iter().map(|s| s.method.name()).collect(),
+            summary.iter().all(|s| s.acceptable()),
+        )
+    }
 }
 
 /// 轴对齐包围盒。
