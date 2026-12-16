@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 # ⚠️ path 依赖；等 rart-core 有远端后改 submodule + tag（PLAN21 §1.1）
-rart-core = { path = "../261211-rart-core", features = ["render", "hrtf", "pose", "runtime"] }
+rart-core = { path = "../261211-rart-core", default-features = false, features = ["render", "hrtf", "pose", "runtime"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
