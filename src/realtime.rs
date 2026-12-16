@@ -1,0 +1,603 @@
+//! 实时音频回调引擎（`PLAN22_6 Phase 4` / `PLAN21 §4.1`）。
+//!
+//! # 硬约束（音频 callback 内）
+//!
+//! 1. **零堆分配**（`CountingAlloc` 门禁测试验证）
+//! 2. **零锁**（通过 `rart_core::runtime::pose_channel` 无锁 SPSC 接收位姿）
+//! 3. **零 `println!` / 零磁盘 I/O**
+//! 4. **任意宿主回调帧长自适应**：OS 回调可能传入 64 / 128 / 256 / 480 / 512 甚至非 2 的幂帧数，
+//!    本模块用预分配的块长 FIFO 桥接到 `BinauralEngine::render_block_into`（固定 `block` 样本）。
+//!
+//! 本模块核心状态机（[`RealtimeCallback`]、[`RealtimeStats`]）**无条件编译**，不依赖 `cpal`，
+//! 确保 CI 与无声卡环境也能执行零分配与并发测试；OS 音频设备驱动放在 `#[cfg(feature = "realtime")]`
+//! 的 [`cpal_out`] 子模块中。
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use rart_core::pose::math::Quat;
+use rart_core::runtime::{PoseConsumer, PoseStamp, PoseTracker};
+
+use crate::engine::BinauralEngine;
+
+/// 实时播放配置。
+#[derive(Debug, Clone)]
+pub struct RealtimeConfig {
+    /// 位姿插入缓冲（µs），默认 3000 µs（3 ms，对齐 `PLAN19 §3`）。
+    pub pose_buffer_us: u64,
+    /// 位姿最大角速度限幅（度/秒），默认 800 °/s。
+    pub max_turn_dps: f64,
+    /// 初始静止姿态（收到第一帧位姿前生效）。
+    pub initial_pose: Quat,
+    /// 线性输出增益（由 `--gain-db` 换算）。
+    pub gain: f32,
+    /// 是否循环播放干声。
+    pub looping: bool,
+    /// 非循环模式下，干声结束后额外排空混响尾的时长（秒）。
+    pub tail_drain_s: f64,
+}
+
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self {
+            pose_buffer_us: 3000,
+            max_turn_dps: 800.0,
+            initial_pose: Quat::IDENTITY,
+            gain: 1.0,
+            looping: false,
+            tail_drain_s: 2.0,
+        }
+    }
+}
+
+/// 跨线程无锁实时遥测（音频回调仅写原子变量，主线程随时读取）。
+#[derive(Debug, Default)]
+pub struct RealtimeStats {
+    pub blocks_rendered: AtomicU64,
+    pub frames_written: AtomicU64,
+    pub poses_consumed: AtomicU64,
+    pub ir_updates: AtomicU64,
+    pub clipped_samples: AtomicU64,
+    pub max_callback_us: AtomicU64,
+    /// 峰值振幅的 `f32::to_bits()`（非负浮点数按位序单调递增，可用 `fetch_max`）。
+    pub peak_bits: AtomicU32,
+    pub finished: AtomicBool,
+}
+
+impl RealtimeStats {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn peak_dbfs(&self) -> f64 {
+        20.0 * (self.peak().max(1e-9) as f64).log10()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn update_peak(&self, abs_val: f32) {
+        if abs_val.is_finite() && abs_val >= 0.0 {
+            self.peak_bits.fetch_max(abs_val.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// 实时音频回调状态机（音频线程独占，构造后全程零分配、零锁）。
+pub struct RealtimeCallback {
+    engine: BinauralEngine,
+    pose_rx: PoseConsumer,
+    tracker: PoseTracker,
+    source_pcm: Vec<f32>,
+    read_pos: usize,
+    looping: bool,
+    tail_remaining: usize,
+    gain: f32,
+    fs: f64,
+    block: usize,
+    samples_rendered: u64,
+    /// 预分配块输入缓冲（len = block）。
+    in_buf: Vec<f32>,
+    /// 预分配双耳块输出 FIFO（len = block），适配任意宿主回调帧长。
+    fifo_l: Vec<f32>,
+    fifo_r: Vec<f32>,
+    fifo_read: usize,
+    fifo_len: usize,
+    stats: Arc<RealtimeStats>,
+}
+
+impl RealtimeCallback {
+    /// 构造回调状态机（在音频线程启动前调用，一次性完成所有缓冲分配）。
+    pub fn new(
+        engine: BinauralEngine,
+        pose_rx: PoseConsumer,
+        source_pcm: Vec<f32>,
+        cfg: RealtimeConfig,
+        stats: Arc<RealtimeStats>,
+    ) -> Self {
+        let block = engine.block;
+        let fs = engine.fs;
+        let tail_remaining = if cfg.looping {
+            0
+        } else {
+            (cfg.tail_drain_s.max(0.0) * fs).round() as usize
+        };
+        let tracker = PoseTracker::new(
+            4096,
+            cfg.pose_buffer_us,
+            cfg.max_turn_dps,
+            cfg.initial_pose,
+        );
+        Self {
+            engine,
+            pose_rx,
+            tracker,
+            source_pcm,
+            read_pos: 0,
+            looping: cfg.looping,
+            tail_remaining,
+            gain: cfg.gain,
+            fs,
+            block,
+            samples_rendered: 0,
+            in_buf: vec![0.0; block],
+            fifo_l: vec![0.0; block],
+            fifo_r: vec![0.0; block],
+            fifo_read: 0,
+            fifo_len: 0,
+            stats,
+        }
+    }
+
+    /// 填充一帧交错浮点输出缓冲（`out.len() == n_frames * channels`）。
+    ///
+    /// **硬保证**：零堆分配、零锁、零日志、支持任意帧长与任意声道数（1 声道下混，≥2 声道前两路写 L/R 其余写 0）。
+    pub fn fill_interleaved(&mut self, out: &mut [f32], channels: usize) {
+        if channels == 0 || out.is_empty() {
+            return;
+        }
+        let t0 = Instant::now();
+        let n_frames = out.len() / channels;
+
+        // 1. 排空无锁 SPSC 位姿队列到音频线程私有 PoseQueue
+        let drained = self.pose_rx.drain_into(&mut self.tracker.queue);
+        if drained > 0 {
+            self.stats.poses_consumed.fetch_add(drained as u64, Ordering::Relaxed);
+        }
+
+        let mut written = 0usize;
+        let mut local_peak = 0.0f32;
+        let mut local_clipped = 0u64;
+
+        while written < n_frames {
+            if self.fifo_read >= self.fifo_len {
+                self.render_next_block();
+            }
+            let avail = self.fifo_len - self.fifo_read;
+            let take = avail.min(n_frames - written);
+
+            if channels == 2 {
+                for i in 0..take {
+                    let sl = self.fifo_l[self.fifo_read + i] * self.gain;
+                    let sr = self.fifo_r[self.fifo_read + i] * self.gain;
+                    local_peak = local_peak.max(sl.abs()).max(sr.abs());
+                    let cl = clamp_sample(sl, &mut local_clipped);
+                    let cr = clamp_sample(sr, &mut local_clipped);
+                    let base = (written + i) * 2;
+                    out[base] = cl;
+                    out[base + 1] = cr;
+                }
+            } else if channels == 1 {
+                for i in 0..take {
+                    let s = 0.5 * (self.fifo_l[self.fifo_read + i] + self.fifo_r[self.fifo_read + i]) * self.gain;
+                    local_peak = local_peak.max(s.abs());
+                    out[written + i] = clamp_sample(s, &mut local_clipped);
+                }
+            } else {
+                for i in 0..take {
+                    let sl = self.fifo_l[self.fifo_read + i] * self.gain;
+                    let sr = self.fifo_r[self.fifo_read + i] * self.gain;
+                    local_peak = local_peak.max(sl.abs()).max(sr.abs());
+                    let base = (written + i) * channels;
+                    out[base] = clamp_sample(sl, &mut local_clipped);
+                    out[base + 1] = clamp_sample(sr, &mut local_clipped);
+                    for c in 2..channels {
+                        out[base + c] = 0.0;
+                    }
+                }
+            }
+
+            self.fifo_read += take;
+            written += take;
+        }
+
+        self.stats.frames_written.fetch_add(written as u64, Ordering::Relaxed);
+        self.stats.update_peak(local_peak);
+        if local_clipped > 0 {
+            self.stats.clipped_samples.fetch_add(local_clipped, Ordering::Relaxed);
+        }
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.stats.max_callback_us.fetch_max(elapsed_us, Ordering::Relaxed);
+    }
+
+    /// 渲染下一个固定块长的双耳音频（全程零堆分配）。
+    fn render_next_block(&mut self) {
+        let len = self.source_pcm.len();
+        if len == 0 {
+            self.in_buf.fill(0.0);
+            if !self.looping {
+                self.stats.finished.store(true, Ordering::Release);
+            }
+        } else if self.looping {
+            for slot in &mut self.in_buf {
+                *slot = self.source_pcm[self.read_pos];
+                self.read_pos += 1;
+                if self.read_pos >= len {
+                    self.read_pos = 0;
+                }
+            }
+        } else {
+            let mut zeros = 0usize;
+            for slot in &mut self.in_buf {
+                if self.read_pos < len {
+                    *slot = self.source_pcm[self.read_pos];
+                    self.read_pos += 1;
+                } else {
+                    *slot = 0.0;
+                    zeros += 1;
+                }
+            }
+            if zeros > 0 {
+                if self.tail_remaining <= zeros {
+                    self.tail_remaining = 0;
+                    self.stats.finished.store(true, Ordering::Release);
+                } else {
+                    self.tail_remaining -= zeros;
+                }
+            }
+        }
+
+        let now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
+        let q = self.tracker.sample_at(now_us);
+        self.engine.render_block_into(&self.in_buf, q, &mut self.fifo_l, &mut self.fifo_r);
+        self.fifo_read = 0;
+        self.fifo_len = self.block;
+        self.samples_rendered += self.block as u64;
+        self.stats.blocks_rendered.fetch_add(1, Ordering::Relaxed);
+        self.stats.ir_updates.store(self.engine.renderer.ir_updates, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> &Arc<RealtimeStats> {
+        &self.stats
+    }
+
+    pub fn current_pose(&self) -> Quat {
+        self.tracker.current()
+    }
+}
+
+#[inline]
+fn clamp_sample(v: f32, clipped: &mut u64) -> f32 {
+    if !v.is_finite() {
+        *clipped += 1;
+        0.0
+    } else if v > 0.99 {
+        *clipped += 1;
+        0.99
+    } else if v < -0.99 {
+        *clipped += 1;
+        -0.99
+    } else {
+        v
+    }
+}
+
+/// 离线启动前单声道重采样（Catmull-Rom 4 点三次插值，用于将输入 WAV 匹配到音频设备采样率）。
+pub fn resample_mono(input: &[f32], src_fs: f64, dst_fs: f64) -> Vec<f32> {
+    if input.is_empty() || src_fs <= 0.0 || dst_fs <= 0.0 || (src_fs - dst_fs).abs() < 0.5 {
+        return input.to_vec();
+    }
+    let ratio = src_fs / dst_fs;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let last = (input.len() - 1) as isize;
+    let at = |idx: isize| -> f32 { input[idx.clamp(0, last) as usize] };
+
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let i1 = pos.floor() as isize;
+        let t = (pos - i1 as f64) as f32;
+        let y0 = at(i1 - 1);
+        let y1 = at(i1);
+        let y2 = at(i1 + 1);
+        let y3 = at(i1 + 2);
+        // Catmull-Rom spline
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let sample = 0.5
+            * ((2.0 * y1)
+                + (-y0 + y2) * t
+                + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
+        out.push(sample);
+    }
+    out
+}
+
+/// 解析一行 JSONL 位姿（`{"t_us":123,"q":[w,x,y,z]}`），供 `--pose-stdin` 与实时桥接复用。
+pub fn parse_pose_jsonl_line(line: &str) -> Result<PoseStamp, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("JSONL 解析失败: {e}"))?;
+    let t_us = v
+        .get("t_us")
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| "缺少 t_us 字段".to_string())?;
+    let q = v
+        .get("q")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "缺少 q 字段".to_string())?;
+    if q.len() != 4 {
+        return Err("q 必须是 4 个分量 [w,x,y,z]".into());
+    }
+    let g = |k: usize| q[k].as_f64().unwrap_or(0.0);
+    Ok(PoseStamp {
+        t_us,
+        q: Quat::new(g(0), g(1), g(2), g(3)).normalize(),
+    })
+}
+
+/// 实时播放位姿驱动模式（生产者线程侧）。
+#[derive(Debug, Clone)]
+pub enum PoseDriver {
+    /// 静止姿态（只写入初始值）。
+    Static(Quat),
+    /// 匀速水平旋转（deg/s），用于无硬件快速双耳听感验收。
+    OrbitDps(f64),
+    /// 回放 JSONL 位姿轨迹（按壁钟时间推进）。
+    Replay(crate::pose::ReplayPose),
+    /// 从标准输入实时读取 JSONL 行（可对接外部 USB/IMU 桥接进程）。
+    StdinJsonl,
+}
+
+#[cfg(feature = "realtime")]
+pub mod cpal_out {
+    //! `cpal` 音频设备后端（仅在 `--features realtime` 时编译）。
+
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use rart_core::pose::math::Quat;
+    use rart_core::runtime::{pose_channel, PoseStamp};
+
+    use super::{parse_pose_jsonl_line, resample_mono, PoseDriver, RealtimeCallback, RealtimeConfig, RealtimeStats};
+    use crate::engine::BinauralEngine;
+    use crate::pose::PoseSource;
+
+    /// 已发现的输出设备摘要。
+    #[derive(Debug, Clone)]
+    pub struct OutputDeviceInfo {
+        pub name: String,
+        pub is_default: bool,
+        pub default_fs: u32,
+        pub channels: u16,
+    }
+
+    /// 枚举当前系统可用的音频输出设备。
+    pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, String> {
+        let host = cpal::default_host();
+        let default_name = host
+            .default_output_device()
+            .and_then(|d| d.name().ok());
+        let devices = host
+            .output_devices()
+            .map_err(|e| format!("枚举输出设备失败: {e}"))?;
+        let mut out = Vec::new();
+        for d in devices {
+            let name = d.name().unwrap_or_else(|_| "<unknown>".into());
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            if let Ok(cfg) = d.default_output_config() {
+                out.push(OutputDeviceInfo {
+                    name,
+                    is_default,
+                    default_fs: cfg.sample_rate().0,
+                    channels: cfg.channels(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// 打开指定（或默认）音频输出设备，返回 `(Device, default_fs, channels)`。
+    pub fn select_output_device(name_substr: Option<&str>) -> Result<(cpal::Device, f64, usize), String> {
+        let host = cpal::default_host();
+        let device = match name_substr {
+            Some(q) => {
+                let q_low = q.to_ascii_lowercase();
+                let mut found = None;
+                for d in host.output_devices().map_err(|e| format!("枚举输出设备失败: {e}"))? {
+                    if let Ok(n) = d.name() {
+                        if n.to_ascii_lowercase().contains(&q_low) {
+                            found = Some(d);
+                            break;
+                        }
+                    }
+                }
+                found.ok_or_else(|| format!("找不到名称包含 {q:?} 的音频输出设备"))?
+            }
+            None => host
+                .default_output_device()
+                .ok_or_else(|| "系统没有默认音频输出设备".to_string())?,
+        };
+        let cfg = device
+            .default_output_config()
+            .map_err(|e| format!("查询设备默认流配置失败: {e}"))?;
+        Ok((device, cfg.sample_rate().0 as f64, cfg.channels() as usize))
+    }
+
+    /// 实时播放汇总报告。
+    #[derive(Debug, Clone)]
+    pub struct PlaySummary {
+        pub device_name: String,
+        pub device_fs: f64,
+        pub channels: usize,
+        pub blocks_rendered: u64,
+        pub frames_written: u64,
+        pub poses_consumed: u64,
+        pub poses_dropped: u64,
+        pub ir_updates: u64,
+        pub max_callback_us: u64,
+        pub peak_dbfs: f64,
+        pub clipped_samples: u64,
+        pub elapsed_s: f64,
+    }
+
+    /// 启动实时音频流并阻塞至播放完毕或达到 `max_duration_s`（若提供）。
+    pub fn run_live_playback(
+        device: cpal::Device,
+        engine: BinauralEngine,
+        source_mono: &[f32],
+        source_fs: f64,
+        cfg: RealtimeConfig,
+        driver: PoseDriver,
+        max_duration_s: Option<f64>,
+    ) -> Result<PlaySummary, String> {
+        let device_name = device.name().unwrap_or_else(|_| "<unknown>".into());
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("读取设备配置失败: {e}"))?;
+        let device_fs = supported.sample_rate().0 as f64;
+        let channels = supported.channels() as usize;
+
+        if (engine.fs - device_fs).abs() > 0.5 {
+            return Err(format!(
+                "引擎采样率 {:.0} Hz 与设备采样率 {:.0} Hz 不一致（请按设备采样率构造引擎）",
+                engine.fs, device_fs
+            ));
+        }
+
+        let pcm = resample_mono(source_mono, source_fs, device_fs);
+        let (mut pose_tx, pose_rx) = pose_channel(1024);
+        let stats = RealtimeStats::new();
+        let mut cb = RealtimeCallback::new(engine, pose_rx, pcm, cfg, Arc::clone(&stats));
+
+        let stream_cfg = cpal::StreamConfig {
+            channels: supported.channels(),
+            sample_rate: supported.sample_rate(),
+            buffer_size: cpal::BufferSize::Default,
+        };
+
+        let err_flag = Arc::new(AtomicBool::new(false));
+        let err_flag_cb = Arc::clone(&err_flag);
+        let stream = device
+            .build_output_stream(
+                &stream_cfg,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    cb.fill_interleaved(data, channels);
+                },
+                move |err| {
+                    eprintln!("⚠️ 音频流错误: {err}");
+                    err_flag_cb.store(true, Ordering::Release);
+                },
+                None,
+            )
+            .map_err(|e| format!("建立输出音频流失败: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_prod = Arc::clone(&stop);
+        let start = Instant::now();
+
+        // 启动独立位姿生产者线程（与音频回调之间完全无锁）
+        let prod_handle = std::thread::spawn(move || match driver {
+            PoseDriver::Static(q) => {
+                let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
+                pose_tx.dropped_count()
+            }
+            PoseDriver::OrbitDps(dps) => {
+                while !stop_prod.load(Ordering::Acquire) {
+                    let t_us = start.elapsed().as_micros() as u64;
+                    let yaw_deg = dps * (t_us as f64 * 1e-6);
+                    let h = yaw_deg.to_radians() * 0.5;
+                    let q = Quat::new(h.cos(), 0.0, h.sin(), 0.0);
+                    let _ = pose_tx.try_push(PoseStamp { t_us, q });
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                pose_tx.dropped_count()
+            }
+            PoseDriver::Replay(rp) => {
+                while !stop_prod.load(Ordering::Acquire) {
+                    let t_us = start.elapsed().as_micros() as u64;
+                    let f = rp.at(t_us);
+                    let _ = pose_tx.try_push(PoseStamp { t_us, q: f.q });
+                    if rp.finished(t_us) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                pose_tx.dropped_count()
+            }
+            PoseDriver::StdinJsonl => {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    if stop_prod.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(l) = line else { break };
+                    let l = l.trim();
+                    if l.is_empty() || l.starts_with('#') {
+                        continue;
+                    }
+                    if let Ok(mut stamp) = parse_pose_jsonl_line(l) {
+                        if stamp.t_us == 0 {
+                            stamp.t_us = start.elapsed().as_micros() as u64;
+                        }
+                        let _ = pose_tx.try_push(stamp);
+                    }
+                }
+                pose_tx.dropped_count()
+            }
+        });
+
+        stream.play().map_err(|e| format!("启动音频流失败: {e}"))?;
+
+        loop {
+            if stats.is_finished() || err_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(limit) = max_duration_s {
+                if start.elapsed().as_secs_f64() >= limit {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        stop.store(true, Ordering::Release);
+        drop(stream);
+        let poses_dropped = prod_handle.join().unwrap_or(0);
+
+        Ok(PlaySummary {
+            device_name,
+            device_fs,
+            channels,
+            blocks_rendered: stats.blocks_rendered.load(Ordering::Relaxed),
+            frames_written: stats.frames_written.load(Ordering::Relaxed),
+            poses_consumed: stats.poses_consumed.load(Ordering::Relaxed),
+            poses_dropped,
+            ir_updates: stats.ir_updates.load(Ordering::Relaxed),
+            max_callback_us: stats.max_callback_us.load(Ordering::Relaxed),
+            peak_dbfs: stats.peak_dbfs(),
+            clipped_samples: stats.clipped_samples.load(Ordering::Relaxed),
+            elapsed_s: start.elapsed().as_secs_f64(),
+        })
+    }
+}

@@ -15,18 +15,25 @@
 | 产物 + 场景 → 双耳引擎（直达 + 一阶镜面 + 晚期尾）| ✅ `engine.rs` |
 | 头追位姿源：静止 / **JSONL 回放** | ✅ `pose.rs`（真机 IMU 待接）|
 | 离线渲染（WAV 进 → 双耳 WAV 出）| ✅ `wav.rs` + `render` 子命令 |
-| 实时播放（系统音频设备）| ❌ 未接（要 `cpal`；离线路径不依赖任何音频设备）|
+| 实时播放（系统音频设备）| ✅ `realtime.rs`（`--features realtime` 启用 `cpal` + 无锁 SPSC 位姿通道；默认构建保持零外部依赖）|
 | 3D 场景渲染（贴图 / 漫游）| ❌ 未做（`PLAN21 §4.4`，M4）|
 | 多声源同时渲染 | ❌ 只渲染单声源（`engine` 已按 `--src` 参数化）|
 
 ## 用法
 
 ```bash
-rart-spatial info   <bundle_dir>            # 产物体检（几何/材质/极点/T60）
-rart-spatial scene                          # 打印示例场景 JSON
-rart-spatial render --bundle <dir> --hrtf <x.sahrf> \
-                    --in in.wav --out out.wav \
-                    [--scene scene.json] [--pose poses.jsonl] [--yaw-deg 25] [--src 0]
+rart-spatial info    <bundle_dir>            # 产物体检（几何/材质/极点/T60）
+rart-spatial scene                           # 打印示例场景 JSON
+rart-spatial render  --bundle <dir> --hrtf <x.sahrf> \
+                     --in in.wav --out out.wav \
+                     [--scene scene.json] [--pose poses.jsonl] [--yaw-deg 25] [--src 0]
+
+# 实时低延迟试听（需 --features realtime）
+cargo run --release --features realtime -- devices
+cargo run --release --features realtime -- play \
+                     --bundle <dir> --hrtf <x.sahrf> --in in.wav \
+                     [--scene scene.json] [--pose poses.jsonl | --orbit-dps 45 | --pose-stdin] \
+                     [--block 128] [--pose-buffer-ms 3.0] [--loop]
 ```
 
 `--pose` 是 JSONL 回放，一行一帧：

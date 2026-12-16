@@ -4,7 +4,7 @@
 //! 实时播放与 3D 漫游见 `PLAN21 §4.4`（M4），本轮未接。
 
 use rart_spatial::wav::{read_wav, write_wav_16, Audio};
-use rart_spatial::{BinauralEngine, ReplayPose, Scene, StaticPose, PoseSource};
+use rart_spatial::{BinauralEngine, PoseSource, ReplayPose, Scene, StaticPose};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -12,26 +12,38 @@ fn main() {
         Some("info") => cmd_info(&args),
         Some("render") => cmd_render(&args),
         Some("scene") => cmd_scene(),
-        _ => { usage(); 2 }
+        Some("devices") => cmd_devices(),
+        Some("play") => cmd_play(&args),
+        Some("-h" | "--help" | "help") => {
+            print!("{}", usage_text());
+            0
+        }
+        _ => {
+            eprint!("{}", usage_text());
+            2
+        }
     };
     std::process::exit(code);
 }
 
-fn usage() {
-    eprintln!(
-        "rart-spatial —— 空间音频实时渲染（骨架）\n\
-         \n\
-         用法:\n\
-         \x20 rart-spatial info   <bundle_dir>\n\
-         \x20 rart-spatial scene            # 打印示例场景 JSON\n\
-         \x20 rart-spatial render --bundle <dir> --hrtf <x.sahrf> [--scene <scene.json>]\n\
-         \x20                      --in <in.wav> --out <out.wav> [--pose <poses.jsonl>]\n\
-         \x20                      [--yaw-deg <deg>] [--src 0]\n\
-         \n\
-         说明:\n\
-         \x20 本轮只有离线渲染（不接音频设备）。--pose 用 JSONL 回放头部姿态，\n\
-         \x20 不给则用 --yaw-deg（默认 0）的静止姿态。"
-    );
+fn usage_text() -> &'static str {
+    "rart-spatial —— 空间音频实时渲染\n\
+     \n\
+     用法:\n\
+     \x20 rart-spatial info    <bundle_dir>\n\
+     \x20 rart-spatial scene             # 打印示例场景 JSON\n\
+     \x20 rart-spatial render  --bundle <dir> --hrtf <x.sahrf> [--scene <scene.json>]\n\
+     \x20                      --in <in.wav> --out <out.wav> [--pose <poses.jsonl>]\n\
+     \x20                      [--yaw-deg <deg>] [--src 0]\n\
+     \x20 rart-spatial devices           # 列出系统音频输出设备（需 --features realtime）\n\
+     \x20 rart-spatial play    --bundle <dir> --hrtf <x.sahrf> --in <in.wav> [--scene <scene.json>]\n\
+     \x20                      [--pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
+     \x20                      [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
+     \x20                      [--loop] [--device <name>] [--duration-s <sec>]\n\
+     \n\
+     说明:\n\
+     \x20 默认构建仅含离线渲染（零外部动态库依赖）。开启实时播放请用：\n\
+     \x20   cargo run --release --features realtime -- play ...\n"
 }
 
 fn arg<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -188,5 +200,174 @@ fn cmd_render(args: &[String]) -> i32 {
     match write_wav_16(&out, std::path::Path::new(outp)) {
         Ok(()) => { println!("已写入 {outp}"); 0 }
         Err(e) => { eprintln!("❌ {e}"); 1 }
+    }
+}
+
+#[cfg(not(feature = "realtime"))]
+fn cmd_devices() -> i32 {
+    eprintln!("❌ 当前构建未启用 `realtime` 特性（cpal 音频设备后端）。");
+    eprintln!("   请改用：cargo run --release --features realtime -- devices");
+    2
+}
+
+#[cfg(not(feature = "realtime"))]
+fn cmd_play(_args: &[String]) -> i32 {
+    eprintln!("❌ 当前构建未启用 `realtime` 特性（cpal 音频设备后端）。");
+    eprintln!("   请改用：cargo run --release --features realtime -- play ...");
+    2
+}
+
+#[cfg(feature = "realtime")]
+fn cmd_devices() -> i32 {
+    match rart_spatial::realtime::cpal_out::list_output_devices() {
+        Ok(list) => {
+            if list.is_empty() {
+                println!("（未发现可用音频输出设备）");
+                return 0;
+            }
+            println!("可用音频输出设备（{}）：", list.len());
+            for d in list {
+                let mark = if d.is_default { "* " } else { "  " };
+                println!("{mark}{}  [{} Hz, {} ch]", d.name, d.default_fs, d.channels);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("❌ {e}");
+            1
+        }
+    }
+}
+
+#[cfg(feature = "realtime")]
+fn cmd_play(args: &[String]) -> i32 {
+    let (Some(bundle_dir), Some(hrtf), Some(inp)) =
+        (arg(args, "--bundle"), arg(args, "--hrtf"), arg(args, "--in"))
+    else {
+        eprintln!(
+            "用法: rart-spatial play --bundle <dir> --hrtf <x.sahrf> --in <in.wav> [--scene <scene.json>]\n\
+             \x20     [--pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
+             \x20     [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
+             \x20     [--loop] [--device <name>] [--duration-s <sec>]"
+        );
+        return 2;
+    };
+
+    let scene = match arg(args, "--scene") {
+        Some(p) => match Scene::from_json_file(p) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("❌ {e}"); return 1 }
+        },
+        None => Scene::default(),
+    };
+    let src_idx: usize = arg(args, "--src").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let block: usize = arg(args, "--block").and_then(|v| v.parse().ok()).unwrap_or(128);
+    if !block.is_power_of_two() || block < 32 {
+        eprintln!("❌ --block 必须是 ≥32 的 2 的幂（实际 {block}）");
+        return 2;
+    }
+    let pose_buffer_ms: f64 = arg(args, "--pose-buffer-ms").and_then(|v| v.parse().ok()).unwrap_or(3.0);
+    let gain_db: f64 = arg(args, "--gain-db").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let looping = args.iter().any(|a| a == "--loop");
+    let max_duration_s: Option<f64> = arg(args, "--duration-s").and_then(|v| v.parse().ok());
+    let yaw: f64 = arg(args, "--yaw-deg").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+
+    let driver = if let Some(p) = arg(args, "--pose") {
+        match ReplayPose::from_jsonl(p) {
+            Ok(rp) => rart_spatial::PoseDriver::Replay(rp),
+            Err(e) => { eprintln!("❌ {e}"); return 1 }
+        }
+    } else if let Some(dps) = arg(args, "--orbit-dps") {
+        match dps.parse::<f64>() {
+            Ok(v) => rart_spatial::PoseDriver::OrbitDps(v),
+            Err(e) => { eprintln!("❌ --orbit-dps 解析失败: {e}"); return 2 }
+        }
+    } else if args.iter().any(|a| a == "--pose-stdin") {
+        rart_spatial::PoseDriver::StdinJsonl
+    } else {
+        rart_spatial::PoseDriver::Static(StaticPose::yaw_deg(yaw).0)
+    };
+
+    let (device, device_fs, device_ch) =
+        match rart_spatial::realtime::cpal_out::select_output_device(arg(args, "--device")) {
+            Ok(x) => x,
+            Err(e) => { eprintln!("❌ {e}"); return 1 }
+        };
+
+    let b = match rart_core::bundle::Bundle::read(bundle_dir) {
+        Ok(b) => b,
+        Err(e) => { eprintln!("❌ 读产物失败: {e}"); return 1 }
+    };
+    let map = match rart_core::hrtf::Map::from_file(hrtf) {
+        Ok(m) => m,
+        Err(e) => { eprintln!("❌ 读 HRTF 失败: {e}"); return 1 }
+    };
+    let input = match std::fs::read(inp) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("❌ 读 {inp} 失败: {e}"); return 1 }
+    };
+    let audio = match read_wav(&input) {
+        Ok(a) => a,
+        Err(e) => { eprintln!("❌ 解析 WAV 失败: {e}"); return 1 }
+    };
+
+    let eng = match BinauralEngine::new(&b, &scene, &map, src_idx, device_fs, block) {
+        Ok(e) => e,
+        Err(e) => { eprintln!("❌ 建引擎失败: {e}"); return 1 }
+    };
+
+    let conv_ms = block as f64 / device_fs * 1e3;
+    let max_t60 = eng.diag.t60_sabine.iter().copied().fold(0.5f64, f64::max).clamp(0.5, 4.0);
+    println!("=== 实时播放（cpal）===");
+    println!("设备       {} @ {:.0} Hz / {} ch",
+             cpal::traits::DeviceTrait::name(&device).unwrap_or_else(|_| "<unknown>".into()),
+             device_fs, device_ch);
+    println!("输入       {} ({:.2} s @ {:.0} Hz{})",
+             inp, audio.frames() as f64 / audio.fs, audio.fs,
+             if (audio.fs - device_fs).abs() >= 0.5 { " → 重采样至设备率" } else { "" });
+    println!("场景       声源 {} @ {:?} ⇒ 听者 {:?}",
+             scene.sources[src_idx].name, scene.sources[src_idx].pos, scene.listener);
+    println!("延迟预算   位姿缓冲 {:.2} ms + 卷积块 {:.2} ms + 宿主输出缓冲",
+             pose_buffer_ms, conv_ms);
+    for w in &eng.diag.warnings {
+        println!("⚠️ {w}");
+    }
+
+    let rt_cfg = rart_spatial::RealtimeConfig {
+        pose_buffer_us: (pose_buffer_ms.max(0.0) * 1e3).round() as u64,
+        max_turn_dps: 800.0,
+        initial_pose: StaticPose::yaw_deg(yaw).0,
+        gain: 10f64.powf(gain_db / 20.0) as f32,
+        looping,
+        tail_drain_s: max_t60,
+    };
+
+    let mono = audio.mono();
+    match rart_spatial::realtime::cpal_out::run_live_playback(
+        device,
+        eng,
+        &mono,
+        audio.fs,
+        rt_cfg,
+        driver,
+        max_duration_s,
+    ) {
+        Ok(s) => {
+            println!("\n=== 播放完成 ===");
+            println!(
+                "时长 {:.2} s | 块 {} | 帧 {} | 位姿消费 {}（丢弃 {}）| IR 更新 {}",
+                s.elapsed_s, s.blocks_rendered, s.frames_written,
+                s.poses_consumed, s.poses_dropped, s.ir_updates
+            );
+            println!(
+                "回调最慢 {} µs（块预算 {:.0} µs）| 峰值 {:.1} dBFS | 削波样本 {}",
+                s.max_callback_us, conv_ms * 1e3, s.peak_dbfs, s.clipped_samples
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("❌ 实时播放失败: {e}");
+            1
+        }
     }
 }

@@ -1,0 +1,330 @@
+//! 实时音频回调硬门禁测试（`PLAN22_6 Phase 4` / `PLAN21 §4.1`）：
+//!
+//! 1. **零堆分配硬闸**：`RealtimeCallback::fill_interleaved` 在非 2 的幂宿主缓冲、
+//!    并发无锁 SPSC 头追转动、触发多次 HRTF IR crossfade 期间 `allocs == 0 && deallocs == 0`；
+//! 2. **变长回调分块不变性**：任意奇数/非对齐帧长序列与逐块离线渲染逐样本一致；
+//! 3. **有限输入 + 混响尾排空**：非循环模式播完干声并排空混响尾后置 `finished`；
+//! 4. **重采样精度**：44.1 kHz → 48 kHz 正弦波幅频保真；
+//! 5. **JSONL 位姿行解析与默认构建特性门禁**。
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rart_core::bundle::{
+    Bundle, Geometry, Manifest, Material, Materials, Poles, Topology, FORMAT_VERSION,
+};
+use rart_core::hrtf::Map;
+use rart_core::pose::math::Quat;
+use rart_core::runtime::{pose_channel, PoseStamp};
+use rart_spatial::{
+    parse_pose_jsonl_line, resample_mono, BinauralEngine, RealtimeCallback, RealtimeConfig,
+    RealtimeStats, Scene,
+};
+
+struct ThreadCountingAlloc;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for ThreadCountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.with(|c| c.get()) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if COUNTING.with(|c| c.get()) {
+            DEALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: ThreadCountingAlloc = ThreadCountingAlloc;
+
+fn box_bundle() -> Bundle {
+    let (x, y, z) = (4.0f32, 3.0f32, 2.5f32);
+    let v = [
+        0.0, 0.0, 0.0, x, 0.0, 0.0, x, y, 0.0, 0.0, y, 0.0,
+        0.0, 0.0, z, x, 0.0, z, x, y, z, 0.0, y, z,
+    ];
+    let mut tri: Vec<u32> = vec![
+        0, 1, 2, 0, 2, 3,
+        4, 6, 5, 4, 7, 6,
+        0, 4, 5, 0, 5, 1,
+        3, 2, 6, 3, 6, 7,
+        0, 3, 7, 0, 7, 4,
+        1, 5, 6, 1, 6, 2,
+    ];
+    for c in tri.chunks_exact_mut(3) {
+        c.swap(1, 2);
+    }
+    let mut materials = BTreeMap::new();
+    materials.insert(
+        "wall".to_string(),
+        Material {
+            absorption: vec![0.15, 0.15, 0.2, 0.25, 0.3, 0.35],
+            scattering: vec![0.1; 6],
+            transmission_loss: vec![],
+        },
+    );
+    Bundle {
+        manifest: Manifest {
+            version: FORMAT_VERSION,
+            created_at: "test".into(),
+            generator: "realtime_callback".into(),
+            files: Default::default(),
+            recipe: Default::default(),
+        },
+        geometry: Geometry {
+            vertices: v.to_vec(),
+            triangles: tri,
+            normals: vec![0.0; 12 * 3],
+            patch_ids: vec![0; 12],
+            material_ids: vec![0; 12],
+        },
+        materials: Materials {
+            band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+            materials,
+        },
+        poles: Poles {
+            modes: vec![],
+            modes_per_band: Default::default(),
+            band_summary: Vec::new(),
+            paths: None,
+        },
+        kernels: None,
+        topology: Topology {
+            open_edges: 0,
+            nonmanifold_edges: 0,
+            degenerate_triangles: 0,
+            surface_m2: 2.0 * (x as f64 * y as f64 + y as f64 * z as f64 + x as f64 * z as f64),
+            volume_m3: x as f64 * y as f64 * z as f64,
+            normals_inward: true,
+            mean_absorption: vec![0.2; 6],
+        },
+    }
+}
+
+fn hrtf() -> Map {
+    Map::parse(include_bytes!("assets/sadie2_d1_az30_el15.sahrf")).expect("HRTF fixture")
+}
+
+fn make_engine(fs: f64, block: usize) -> BinauralEngine {
+    let b = box_bundle();
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s".into(),
+            pos: [0.5, 0.5, 0.5],
+            gain_db: 0.0,
+        }],
+    };
+    BinauralEngine::new(&b, &scene, &hrtf(), 0, fs, block).expect("engine")
+}
+
+fn tone_pcm(n: usize, fs: f64, freq: f64) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.25 * (2.0 * std::f64::consts::PI * freq * i as f64 / fs).sin() as f32)
+        .collect()
+}
+
+#[test]
+fn realtime_callback_is_strictly_zero_alloc_under_rotation_and_odd_buffers() {
+    let fs = 48000.0;
+    let block = 128;
+    let eng = make_engine(fs, block);
+    let (mut pose_tx, pose_rx) = pose_channel(512);
+    let stats = RealtimeStats::new();
+    let pcm = tone_pcm(4800, fs, 440.0);
+    let cfg = RealtimeConfig {
+        pose_buffer_us: 3000,
+        max_turn_dps: 800.0,
+        initial_pose: Quat::IDENTITY,
+        gain: 0.8,
+        looping: true,
+        tail_drain_s: 0.0,
+    };
+    let mut cb = RealtimeCallback::new(eng, pose_rx, pcm, cfg, stats.clone());
+
+    // 预热 2 个回调，然后开启线程局部零分配计数
+    let mut buf = vec![0.0f32; 512 * 2];
+    cb.fill_interleaved(&mut buf[..128 * 2], 2);
+    cb.fill_interleaved(&mut buf[..128 * 2], 2);
+
+    // 预先推入一批平滑转动位姿（0° → 90°，每 2 ms 一帧，触发多次 2° IR crossfade）
+    for k in 0..200u64 {
+        let t_us = k * 2000;
+        let yaw = 0.5 * k as f64;
+        assert!(pose_tx.try_push(PoseStamp {
+            t_us,
+            q: Quat::from_ypr_deg(yaw, 0.0, 0.0),
+        }));
+    }
+
+    let host_sizes = [64usize, 137, 256, 480, 19, 512, 97, 300];
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
+
+    let mut energy = 0.0f64;
+    for round in 0..6 {
+        for &nf in &host_sizes {
+            let slice = &mut buf[..nf * 2];
+            cb.fill_interleaved(slice, 2);
+            for &s in slice.iter() {
+                assert!(s.is_finite());
+                energy += (s as f64) * (s as f64);
+            }
+        }
+        // 在回调之间再推一批位姿（模拟实时生产者线程持续推流）
+        COUNTING.with(|c| c.set(false));
+        let base_k = 200 + round * 30;
+        for j in 0..30u64 {
+            let k = base_k + j;
+            let _ = pose_tx.try_push(PoseStamp {
+                t_us: k * 2000,
+                q: Quat::from_ypr_deg(0.5 * k as f64, 0.0, 0.0),
+            });
+        }
+        COUNTING.with(|c| c.set(true));
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let allocs = ALLOCS.load(Ordering::SeqCst);
+    let deallocs = DEALLOCS.load(Ordering::SeqCst);
+
+    let poses = stats.poses_consumed.load(Ordering::Relaxed);
+    let updates = stats.ir_updates.load(Ordering::Relaxed);
+    assert_eq!(allocs, 0, "音频回调内发生 {allocs} 次堆分配！");
+    assert_eq!(deallocs, 0, "音频回调内发生 {deallocs} 次堆释放！");
+    assert!(poses >= 200, "SPSC 位姿应被消费，实际 {poses}");
+    assert!(updates >= 5, "转动 90° 应触发多次 IR crossfade，实际 {updates}");
+    assert!(energy > 1e-3, "回调输出不应为静音");
+}
+
+#[test]
+fn variable_host_buffer_sizes_match_block_render_bit_for_bit() {
+    let fs = 48000.0;
+    let block = 128;
+    let total_frames = 1024;
+    let pcm = tone_pcm(total_frames, fs, 600.0);
+
+    // 参考：直接按 128 块调用 BinauralEngine::render_block_into
+    let mut ref_eng = make_engine(fs, block);
+    let mut ref_interleaved = Vec::with_capacity(total_frames * 2);
+    let mut ol = vec![0.0f32; block];
+    let mut or = vec![0.0f32; block];
+    for chunk in pcm.chunks(block) {
+        ref_eng.render_block_into(chunk, Quat::IDENTITY, &mut ol, &mut or);
+        for i in 0..block {
+            ref_interleaved.push(ol[i].clamp(-0.99, 0.99));
+            ref_interleaved.push(or[i].clamp(-0.99, 0.99));
+        }
+    }
+
+    // 待测：用不规则宿主缓冲尺寸拉取同样 1024 帧
+    let rt_eng = make_engine(fs, block);
+    let (_tx, rx) = pose_channel(32);
+    let stats = RealtimeStats::new();
+    let cfg = RealtimeConfig {
+        gain: 1.0,
+        looping: false,
+        tail_drain_s: 0.0,
+        ..Default::default()
+    };
+    let mut cb = RealtimeCallback::new(rt_eng, rx, pcm, cfg, stats);
+    let chunks = [37usize, 128, 19, 256, 111, 473]; // sum = 1024
+    let mut got = Vec::with_capacity(total_frames * 2);
+    for &nf in &chunks {
+        let mut tmp = vec![0.0f32; nf * 2];
+        cb.fill_interleaved(&mut tmp, 2);
+        got.extend_from_slice(&tmp);
+    }
+
+    assert_eq!(got.len(), ref_interleaved.len());
+    let max_diff = got
+        .iter()
+        .zip(&ref_interleaved)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-7,
+        "变长宿主回调与定长块渲染不一致：max_diff = {max_diff}"
+    );
+}
+
+#[test]
+fn non_looping_drains_reverb_tail_then_marks_finished() {
+    let fs = 48000.0;
+    let eng = make_engine(fs, 128);
+    let (_tx, rx) = pose_channel(32);
+    let stats = RealtimeStats::new();
+    let cfg = RealtimeConfig {
+        looping: false,
+        tail_drain_s: 0.05, // 2400 样本排空
+        ..Default::default()
+    };
+    let mut cb = RealtimeCallback::new(eng, rx, tone_pcm(512, fs, 500.0), cfg, stats.clone());
+    let mut buf = vec![0.0f32; 256 * 2];
+
+    // 前 2 块（512 样本）刚播完干声，仍在排空混响尾，不应 finished
+    cb.fill_interleaved(&mut buf, 2);
+    cb.fill_interleaved(&mut buf, 2);
+    assert!(!stats.is_finished(), "混响尾尚未排空，不应提前结束");
+
+    // 继续拉取约 3000 样本，应完成排空
+    for _ in 0..14 {
+        cb.fill_interleaved(&mut buf, 2);
+    }
+    assert!(stats.is_finished(), "干声 + 混响尾排空后应置 finished");
+}
+
+#[test]
+fn resample_mono_preserves_sine_wave_across_44100_to_48000() {
+    let src_fs = 44100.0;
+    let dst_fs = 48000.0;
+    let f = 1000.0;
+    let src = tone_pcm(4410, src_fs, f);
+    let dst = resample_mono(&src, src_fs, dst_fs);
+    assert_eq!(dst.len(), 4800);
+    // 避开首尾各 8 个样本边界，校验与解析 1 kHz 正弦波误差
+    let max_err = (16..dst.len() - 16)
+        .map(|i| {
+            let want = 0.25 * (2.0 * std::f64::consts::PI * f * i as f64 / dst_fs).sin() as f32;
+            (dst[i] - want).abs()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-3, "重采样误差过大: {max_err}");
+}
+
+#[test]
+fn parse_pose_jsonl_line_validates_format() {
+    let s = parse_pose_jsonl_line(r#"{"t_us": 12000, "q": [1.0, 0.0, 0.0, 0.0]}"#).unwrap();
+    assert_eq!(s.t_us, 12000);
+    assert!(s.q.angle_to(Quat::IDENTITY) < 1e-9);
+    assert!(parse_pose_jsonl_line(r#"{"t_us": 1, "q": [1.0, 0.0]}"#).is_err());
+}
+
+#[cfg(not(feature = "realtime"))]
+#[test]
+fn play_subcommand_without_realtime_feature_exits_2_with_hint() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rart-spatial"))
+        .arg("play")
+        .output()
+        .expect("run rart-spatial play");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--features realtime"),
+        "expected feature hint, got: {stderr}"
+    );
+}
