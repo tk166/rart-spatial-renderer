@@ -387,3 +387,73 @@ fn play_subcommand_without_realtime_feature_exits_2_with_hint() {
         "expected feature hint, got: {stderr}"
     );
 }
+
+/// **Phase A 门禁 (`S-P0-3`)**：外部 IMU 使用非零 Unix Epoch 时间戳且存在 +100 ppm 晶振漂移时，
+/// 音频回调时钟同步器必须零分配锚定并准确追踪旋转姿态，不出现永久滞后或失锁。
+#[test]
+fn clock_sync_tracks_nonzero_imu_epoch_and_drift_zero_alloc() {
+    let fs = 48000.0;
+    let block = 128;
+    let eng = make_engine(fs, block);
+    let (mut pose_tx, pose_rx) = pose_channel(512);
+    let stats = RealtimeStats::new();
+    let pcm = tone_pcm(48000, fs, 440.0);
+    let cfg = RealtimeConfig {
+        pose_buffer_us: 3000,
+        max_turn_dps: 800.0,
+        initial_pose: Quat::IDENTITY,
+        gain: 0.8,
+        looping: true,
+        tail_drain_s: 0.0,
+    };
+    let mut cb = RealtimeCallback::new(eng, pose_rx, pcm, cfg, stats);
+
+    // 模拟 Unix epoch 微秒起点（1.7e15 µs）+ 90°/s 旋转 + +100 ppm 晶振漂移
+    let epoch_us: u64 = 1_700_000_000_000_000;
+    let dps = 90.0f64;
+    let mut buf = vec![0.0f32; block * 2];
+
+    // 预热 2 块（发送初始 IMU 帧完成锚定）
+    for k in 0..2usize {
+        let t_audio_us = ((k * block) as f64 / fs * 1e6).round() as u64;
+        let t_imu = epoch_us + t_audio_us;
+        assert!(pose_tx.try_push(PoseStamp {
+            t_us: t_imu,
+            q: Quat::from_ypr_deg(dps * (t_audio_us as f64 * 1e-6), 0.0, 0.0),
+        }));
+        cb.fill_interleaved(&mut buf, 2);
+    }
+
+    // 开启硬零分配监测，推进 0.5 秒（~188 块），IMU 时钟比音频时钟快 +100 ppm
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
+
+    let total_blocks = 188usize;
+    for k in 2..total_blocks {
+        let t_audio_us = ((k * block) as f64 / fs * 1e6).round() as u64;
+        let t_imu = epoch_us + ((t_audio_us as f64) * 1.0001).round() as u64;
+        let yaw = dps * (t_audio_us as f64 * 1e-6);
+        assert!(pose_tx.try_push(PoseStamp {
+            t_us: t_imu,
+            q: Quat::from_ypr_deg(yaw, 0.0, 0.0),
+        }));
+        cb.fill_interleaved(&mut buf, 2);
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let allocs = ALLOCS.load(Ordering::SeqCst);
+    let deallocs = DEALLOCS.load(Ordering::SeqCst);
+    assert_eq!(allocs, 0, "时钟同步热路径发生了 {allocs} 次堆分配");
+    assert_eq!(deallocs, 0, "时钟同步热路径发生了 {deallocs} 次堆释放");
+
+    // 0.5 s 时理论旋转约 45°（扣 3 ms buffer ≈ 44.7°）；未锚定旧代码会卡在 0°！
+    let expected_s = ((total_blocks - 1) * block) as f64 / fs - 0.003;
+    let expected_q = Quat::from_ypr_deg(dps * expected_s, 0.0, 0.0);
+    let err_deg = cb.current_pose().angle_to(expected_q);
+    println!("Epoch IMU +100ppm 漂移追踪：角度误差 {err_deg:.2}°（预期 < 2.0°）");
+    assert!(
+        err_deg < 2.0,
+        "非零 IMU 时间戳未正确锚定/同步：误差 {err_deg:.2}°"
+    );
+}

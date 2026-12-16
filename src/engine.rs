@@ -140,7 +140,9 @@ impl BinauralEngine {
 
         // ── ③ 直达（声压参考口径 p_1m = 1：1 m 自由场平直 0 dB，消除 Q=1 的 ω +6 dB/oct 倾斜与 +40 dB 过载）
         let r = dist(src.pos, dst);
-        let g_direct = dir.gain(unit(sub(src.pos, dst)), aim);
+        let direct_delay_s = r / 343.0;
+        // ⭐ 指向性按「声源 → 听点」发射方向取；HRTF 到达方向按「听点 → 声源」取
+        let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
         let direct = Tap::pressure_dir(0.0, r,
             std::array::from_fn(|b| gain * g_direct[b]), unit(sub(src.pos, dst)), "direct");
 
@@ -154,7 +156,7 @@ impl BinauralEngine {
             let g_emit = dir.gain(unit(sub(t.point, src.pos)), aim);
             let mut amp = refl.specular;
             for b in 0..6 { amp[b] *= gain * g_emit[b] }
-            early_out.push(tap_from_early(t, amp, dst));
+            early_out.push(tap_from_early(t, amp, dst, direct_delay_s));
         }
 
         // ── ⑤ 晚期：T60 用**统一口径**并按频率对齐到标准 6 带槽位（`S0-C / S1-B / PLAN22_6 R-5`）
@@ -222,8 +224,17 @@ impl BinauralEngine {
             tail: Some(tail),
             late_transition: None,
         };
+        let map_use = if (map.fs as f64 - fs).abs() > 0.5 {
+            warnings.push(format!(
+                "HRTF 采样率 {:.0} Hz 与引擎采样率 {:.0} Hz 不同，已在加载期自动窗控 sinc 重采样",
+                map.fs, fs
+            ));
+            std::borrow::Cow::Owned(map.resample_to(fs as f32))
+        } else {
+            std::borrow::Cow::Borrowed(map)
+        };
         let s_cfg = SpatialConfig { block, fs, ir_update_deg: 2.0, diffuse_coherence: 0.3 };
-        let renderer = SpatialRenderer::new(map, cfg, s_cfg);
+        let renderer = SpatialRenderer::new(&map_use, cfg, s_cfg);
 
         Ok(Self {
             renderer, fs, block,
@@ -255,6 +266,11 @@ impl BinauralEngine {
     pub fn render_block(&mut self, x: &[f32], q: Quat) -> (Vec<f32>, Vec<f32>) {
         self.renderer.process(x, q)
     }
+
+    /// 只读诊断：返回直达声与全部一阶早期反射的相对延迟（秒）。
+    pub fn direct_and_early_delays_s(&self) -> (f64, Vec<f64>) {
+        self.renderer.direct_and_early_delays_s()
+    }
 }
 
 // ⛔⛔ `[S0-D 删除，2026-12-14]` 这里曾是 `modal_params_from_poles`（约 35 行）。
@@ -274,12 +290,15 @@ impl BinauralEngine {
 //
 // 保留这段注释而不是直接删干净，是因为"删了但没记录"会让下一个人重新写一遍同样的代码。
 
-fn tap_from_early(t: &EarlyTap, amp: [f64; 6], dst: [f64; 3]) -> Tap {
+fn tap_from_early(t: &EarlyTap, amp: [f64; 6], dst: [f64; 3], direct_delay_s: f64) -> Tap {
     // ⚠️ `EarlyTap::direction` 是「反射点 → 听点」（声波**传播**方向），
     // 而 `Tap::direction` 要的是「听点 → 镜像源」（HRTF 查询方向）⇒ **取反**。
     // 弄反的后果：左右声像镜像（听上去"反了但说不出哪不对"），而且不会报错。
+    // ⚠️ 直达声已对齐到 `delay_s = 0.0`（扣除了 `direct_delay_s = r/c`），
+    // 一阶反射必须扣除同一个 `direct_delay_s`，使 ITDG 严格等于 `(d₁ + d₂ − r) / c`。
     let d = unit(sub(t.point, dst));
-    Tap::pressure_dir(t.delay, (t.d1 + t.d2).max(1e-6), amp, d, format!("early:{}", t.material))
+    let rel_delay_s = (t.delay - direct_delay_s).max(0.0);
+    Tap::pressure_dir(rel_delay_s, (t.d1 + t.d2).max(1e-6), amp, d, format!("early:{}", t.material))
 }
 
 fn mesh_from_bundle(b: &Bundle) -> Result<MeshData, String> {
@@ -386,9 +405,17 @@ pub fn align_band_t60(
             let dist = (slots[slot] / s.band_hz).log2().abs();
             if dist < best_dist[slot] {
                 best_dist[slot] = dist;
-                t[slot] = s.t30_s.unwrap_or(f64::NAN);
-                methods[slot] = if s.method == "edc" { "EDC" } else { "slowest-pole" };
-                slot_ok[slot] = s.method == "edc" && !s.record_short && s.t30_s.is_some();
+                if s.record_short {
+                    // H6 闸：记录不足时不得将不可信的 t30_s 喂给晚期混响；
+                    // 若 t20 有限则降级用 t20，否则留 NaN 退回 Sabine。
+                    t[slot] = s.t20_s.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(f64::NAN);
+                    methods[slot] = if t[slot].is_finite() { "EDC-t20-short" } else { "fallback-sabine" };
+                    slot_ok[slot] = false;
+                } else {
+                    t[slot] = s.t30_s.unwrap_or(f64::NAN);
+                    methods[slot] = if s.method == "edc" { "EDC" } else { "slowest-pole" };
+                    slot_ok[slot] = s.method == "edc" && s.t30_s.is_some();
+                }
             }
         }
         let ok = slot_ok.iter().all(|&v| v);

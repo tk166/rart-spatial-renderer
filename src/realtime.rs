@@ -90,11 +90,71 @@ impl RealtimeStats {
     }
 }
 
+/// 零分配音频-位姿双时钟域同步器（初始锚定 + 慢速一阶 PLL，跟踪硬件晶振漂移与非零 IMU 时间戳）。
+#[derive(Debug, Clone, Copy)]
+struct PoseClockSync {
+    anchored: bool,
+    /// 整数初始偏移：`anchor_pose_us - audio_now_us`，保留 64 位时间戳（含 Unix epoch µs）的精确 1 µs 分辨率。
+    base_offset_us: i128,
+    /// 慢速一阶 PLL 累加修正量（µs），吸收音频 DAC 晶振与壁钟/IMU 之间的 20..100 ppm 长期漂移。
+    pll_corr_us: f64,
+}
+
+impl PoseClockSync {
+    fn new() -> Self {
+        Self {
+            anchored: false,
+            base_offset_us: 0,
+            pll_corr_us: 0.0,
+        }
+    }
+
+    #[inline]
+    fn observe_batch(&mut self, audio_now_us: u64, first_t: u64, last_t: u64, count: usize) {
+        if !self.anchored {
+            // 首批起点接近 0（静态/回放/预填轨迹）时锚定到 first_t 保持从头回放；
+            // 若起点远大于当前音频时钟（例如外部 IMU 设备运行时间或 Unix epoch µs），直接锚定到最新帧 last_t。
+            let anchor_t = if first_t <= audio_now_us.saturating_add(50_000) {
+                first_t
+            } else {
+                last_t
+            };
+            self.base_offset_us = anchor_t as i128 - audio_now_us as i128;
+            self.pll_corr_us = 0.0;
+            self.anchored = true;
+            return;
+        }
+        let predicted = (audio_now_us as i128 + self.base_offset_us) as f64 + self.pll_corr_us;
+        let err_us = (last_t as i128 - (audio_now_us as i128 + self.base_offset_us)) as f64
+            - self.pll_corr_us;
+        let _ = predicted;
+        if err_us.abs() > 2_000_000.0 {
+            // > 2 s 跳变（例如外部 IMU 重启/重新校时）：立即重锚定
+            self.base_offset_us = last_t as i128 - audio_now_us as i128;
+            self.pll_corr_us = 0.0;
+        } else if count <= 32 && err_us.abs() < 500_000.0 {
+            // 慢速一阶锁相：每批限幅 ±50 µs，抑制到达抖动同时平滑消除晶振漂移
+            self.pll_corr_us += (err_us * 0.005).clamp(-50.0, 50.0);
+        }
+    }
+
+    #[inline]
+    fn map_audio_to_pose_us(&self, audio_now_us: u64) -> u64 {
+        if !self.anchored {
+            audio_now_us
+        } else {
+            let mapped = audio_now_us as i128 + self.base_offset_us + self.pll_corr_us.round() as i128;
+            if mapped <= 0 { 0 } else if mapped > u64::MAX as i128 { u64::MAX } else { mapped as u64 }
+        }
+    }
+}
+
 /// 实时音频回调状态机（音频线程独占，构造后全程零分配、零锁）。
 pub struct RealtimeCallback {
     engine: BinauralEngine,
     pose_rx: PoseConsumer,
     tracker: PoseTracker,
+    clock_sync: PoseClockSync,
     source_pcm: Vec<f32>,
     read_pos: usize,
     looping: bool,
@@ -139,6 +199,7 @@ impl RealtimeCallback {
             engine,
             pose_rx,
             tracker,
+            clock_sync: PoseClockSync::new(),
             source_pcm,
             read_pos: 0,
             looping: cfg.looping,
@@ -166,10 +227,25 @@ impl RealtimeCallback {
         let t0 = Instant::now();
         let n_frames = out.len() / channels;
 
-        // 1. 排空无锁 SPSC 位姿队列到音频线程私有 PoseQueue
-        let drained = self.pose_rx.drain_into(&mut self.tracker.queue);
+        // 1. 排空无锁 SPSC 位姿队列到音频线程私有 PoseQueue，并同步双时钟域
+        let mut drained = 0usize;
+        let mut first_t = 0u64;
+        let mut last_t = 0u64;
+        while let Some(s) = self.pose_rx.try_pop() {
+            if drained == 0 {
+                first_t = s.t_us;
+            }
+            last_t = s.t_us;
+            self.tracker.queue.push(s.t_us, s.q);
+            while self.tracker.queue.span_us() > 4_000_000 && self.tracker.queue.len() > 2 {
+                self.tracker.queue.drop_oldest();
+            }
+            drained += 1;
+        }
         if drained > 0 {
             self.stats.poses_consumed.fetch_add(drained as u64, Ordering::Relaxed);
+            let audio_now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
+            self.clock_sync.observe_batch(audio_now_us, first_t, last_t, drained);
         }
 
         let mut written = 0usize;
@@ -264,8 +340,9 @@ impl RealtimeCallback {
             }
         }
 
-        let now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
-        let q = self.tracker.sample_at(now_us);
+        let audio_now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
+        let pose_now_us = self.clock_sync.map_audio_to_pose_us(audio_now_us);
+        let q = self.tracker.sample_at(pose_now_us);
         self.engine.render_block_into(&self.in_buf, q, &mut self.fifo_l, &mut self.fifo_r);
         self.fifo_read = 0;
         self.fifo_len = self.block;
@@ -371,7 +448,7 @@ pub mod cpal_out {
     //! `cpal` 音频设备后端（仅在 `--features realtime` 时编译）。
 
     use std::io::BufRead;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -496,22 +573,77 @@ pub mod cpal_out {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let err_flag = Arc::new(AtomicBool::new(false));
-        let err_flag_cb = Arc::clone(&err_flag);
-        let stream = device
-            .build_output_stream(
-                &stream_cfg,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    cb.fill_interleaved(data, channels);
-                },
-                move |err| {
-                    eprintln!("⚠️ 音频流错误: {err}");
-                    err_flag_cb.store(true, Ordering::Release);
-                },
-                None,
-            )
-            .map_err(|e| format!("建立输出音频流失败: {e}"))?;
+        // 音频错误回调禁做 eprintln! / 分配 / 锁，仅记录原子计数，待主线程退出流后报告
+        let err_count = Arc::new(AtomicU64::new(0));
+        let err_count_cb = Arc::clone(&err_count);
+        let err_fn = move |_err: cpal::StreamError| {
+            err_count_cb.fetch_add(1, Ordering::Release);
+        };
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => device
+                .build_output_stream(
+                    &stream_cfg,
+                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        cb.fill_interleaved(data, channels);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("建立 F32 输出音频流失败: {e}"))?,
+            cpal::SampleFormat::I16 => {
+                // 预分配固定转换缓冲并分块渲染，确保音频回调对任意宿主缓冲长严格零堆分配
+                let mut scratch = vec![0.0f32; 4096 * channels.max(1)];
+                device
+                    .build_output_stream(
+                        &stream_cfg,
+                        move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                            let step = scratch.len().max(channels.max(1));
+                            let mut off = 0usize;
+                            while off < data.len() {
+                                let n = (data.len() - off).min(step);
+                                cb.fill_interleaved(&mut scratch[..n], channels);
+                                for i in 0..n {
+                                    data[off + i] =
+                                        (scratch[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                                }
+                                off += n;
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 I16 输出音频流失败: {e}"))?
+            }
+            cpal::SampleFormat::U16 => {
+                let mut scratch = vec![0.0f32; 4096 * channels.max(1)];
+                device
+                    .build_output_stream(
+                        &stream_cfg,
+                        move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                            let step = scratch.len().max(channels.max(1));
+                            let mut off = 0usize;
+                            while off < data.len() {
+                                let n = (data.len() - off).min(step);
+                                cb.fill_interleaved(&mut scratch[..n], channels);
+                                for i in 0..n {
+                                    data[off + i] = ((scratch[i].clamp(-1.0, 1.0) * 0.5 + 0.5)
+                                        * 65535.0)
+                                        .round() as u16;
+                                }
+                                off += n;
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 U16 输出音频流失败: {e}"))?
+            }
+            other => {
+                return Err(format!("不支持的设备采样格式: {other:?}（支持 F32 / I16 / U16）"));
+            }
+        };
 
+        let is_stdin = matches!(driver, PoseDriver::StdinJsonl);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_prod = Arc::clone(&stop);
         let start = Instant::now();
@@ -570,7 +702,7 @@ pub mod cpal_out {
         stream.play().map_err(|e| format!("启动音频流失败: {e}"))?;
 
         loop {
-            if stats.is_finished() || err_flag.load(Ordering::Acquire) {
+            if stats.is_finished() || err_count.load(Ordering::Acquire) > 0 {
                 break;
             }
             if let Some(limit) = max_duration_s {
@@ -583,7 +715,16 @@ pub mod cpal_out {
 
         stop.store(true, Ordering::Release);
         drop(stream);
-        let poses_dropped = prod_handle.join().unwrap_or(0);
+        let n_errs = err_count.load(Ordering::Acquire);
+        if n_errs > 0 {
+            eprintln!("⚠️ 音频流运行期间发生 {n_errs} 次驱动错误");
+        }
+        // `StdinJsonl` 的生产者阻塞在 OS `stdin.lines()` 上，设置 stop 后不阻塞 join 避免挂死
+        let poses_dropped = if is_stdin {
+            0
+        } else {
+            prod_handle.join().unwrap_or(0)
+        };
 
         Ok(PlaySummary {
             device_name,

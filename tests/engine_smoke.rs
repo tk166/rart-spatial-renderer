@@ -355,3 +355,218 @@ fn five_band_modes_align_late_t60() {
         assert!((t[i + 1] - t60s[i]).abs() < 1e-12, "槽位 {} 应为 {}", i + 1, t60s[i]);
     }
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// `PLAN23_1 Phase A` 门禁：`S-P0-1`（ITDG 对齐）、`S-P0-2`（直达指向性方向）、
+// `S-P0-4`（多采样率 HRTF 自动重采样）、`P1-9`（record_short 不喂给晚期尾）
+// ══════════════════════════════════════════════════════════════════════════
+
+/// **Phase A 门禁 (`S-P0-1`)**：直达声在 `t=0`，一阶早期反射必须在相对延迟
+/// `ITDG = (d1 + d2 - r) / c` 到达（而非绝对延迟 `(d1 + d2) / c`）。
+#[test]
+fn early_itdg_matches_path_difference_relative_to_direct() {
+    // 10 × 10 × 2.5 m 扁房间，声源/听者相距 r=6 m，最近反射面为地/顶（z=0, z=2.5），
+    // d1+d2 = 2·√(3² + 1.25²) = 6.5000 m ⇒ 理论 ITDG = (6.5 - 6.0)/343 = 1.458 ms，
+    // 而绝对延迟是 6.5/343 = 18.95 ms（相差 17.5 ms = 840 样本，肉眼可分）。
+    let (x, y, z) = (10.0f32, 10.0f32, 2.5f32);
+    let mut b = box_bundle();
+    b.geometry.vertices = vec![
+        0.0, 0.0, 0.0,  x, 0.0, 0.0,  x, y, 0.0,  0.0, y, 0.0,
+        0.0, 0.0, z,    x, 0.0, z,    x, y, z,    0.0, y, z,
+    ];
+    b.topology.volume_m3 = (x * y * z) as f64;
+    b.topology.surface_m2 = 2.0 * (x * y + y * z + x * z) as f64;
+    // 把墙吸声调低让一阶反射清晰可见；晚期 T60 设很小减少背景干扰
+    let m = b.materials.materials.get_mut("wall").unwrap();
+    m.absorption = vec![0.05; 6];
+    m.scattering = vec![0.0; 6];
+
+    let scene = Scene {
+        listener: [8.0, 5.0, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s".into(),
+            pos: [2.0, 5.0, 1.25],
+            gain_db: 0.0,
+        }],
+    };
+    let fs = 48000.0;
+    let block = 128;
+    let mut eng = BinauralEngine::new(&b, &scene, &hrtf(), 0, fs, block).expect("engine");
+    // ① 精确检查引擎内部配置：直达 delay_s == 0，最短一阶反射严格等于 (6.5 - 6.0) / 343.0
+    let (d_dir, early_d) = eng.direct_and_early_delays_s();
+    assert!((d_dir - 0.0).abs() < 1e-12, "直达声应已对齐到 0 s，实得 {d_dir}");
+    let min_early_s = early_d.iter().copied().fold(f64::INFINITY, f64::min);
+    let expected_itdg_s = (6.5 - 6.0) / 343.0;
+    assert!(
+        (min_early_s - expected_itdg_s).abs() < 1.0 / fs,
+        "最短一阶反射 ITDG 偏差超 1 样本：实得 {:.6} s vs 理论 {:.6} s（若未减直达时延会是 {:.6} s）",
+        min_early_s,
+        expected_itdg_s,
+        6.5 / 343.0
+    );
+
+    // ② 脉冲响应端到端校验：直达峰之后 +70 样本（1.46 ms，早于 FDN 最小延迟线 6.5 ms）处必须出现清晰首反射峰
+    let mut imp = vec![0.0f32; block * 8];
+    imp[0] = 1.0;
+    let mut out_l = Vec::new();
+    for ch in imp.chunks(block) {
+        let (l, _r) = eng.render_block(ch, Quat::IDENTITY);
+        out_l.extend_from_slice(&l);
+    }
+    let (direct_idx, direct_peak) = out_l[..512]
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(i, &v)| (i, v.abs()))
+        .unwrap();
+    let expected_itdg_samp = (expected_itdg_s * fs).round() as usize;
+    let win_lo = direct_idx + expected_itdg_samp.saturating_sub(12);
+    let win_hi = (direct_idx + expected_itdg_samp + 12).min(out_l.len());
+    let early_window_peak = out_l[win_lo..win_hi]
+        .iter()
+        .fold(0.0f32, |a, &v| a.max(v.abs()));
+    println!(
+        "ITDG 校验：min_early={:.3} ms (理论 {:.3} ms), 直达峰 idx={direct_idx} peak={direct_peak:.4}, +{expected_itdg_samp} samp 窗内峰={early_window_peak:.4}",
+        min_early_s * 1e3, expected_itdg_s * 1e3
+    );
+    assert!(
+        early_window_peak > direct_peak * 0.25,
+        "一阶反射未出现在理论 ITDG (+{expected_itdg_samp} 样本) 处：early={early_window_peak:.4} vs direct={direct_peak:.4}"
+    );
+}
+
+/// **Phase A 门禁 (`S-P0-2` + `P1-9`)**：非对称指向性声源在「正对听者」与「背对听者」以及
+/// 左右非对称指向下，直达声能量必须与物理发射方向（声源→听点）及右手方位角一致。
+#[test]
+fn asymmetric_directivity_front_vs_back_and_left_right() {
+    use rart_core::render::directivity::Directivity;
+
+    // 高度不对称的指向性网格：正前 0° = 0 dB，左 +90° = -3 dB，右 -90° = -18 dB，正后 ±180° = -24 dB
+    let json = r#"{
+        "az_deg": [-180, -90, 0, 90, 180],
+        "el_deg": [0],
+        "gains_db": [[
+            [-24,-24,-24,-24,-24,-24],
+            [-18,-18,-18,-18,-18,-18],
+            [0,0,0,0,0,0],
+            [-3,-3,-3,-3,-3,-3],
+            [-24,-24,-24,-24,-24,-24]
+        ]],
+        "source": "asym-test"
+    }"#;
+    let dir = Directivity::from_json(json).unwrap();
+
+    // 大吸声房间使早反射极弱，首块前段由直达声主导
+    let mut b = box_bundle();
+    b.materials.materials.get_mut("wall").unwrap().absorption = vec![0.95; 6];
+    // 声源在 [1.0, 1.5, 1.25]，听者在 [3.0, 1.5, 1.25] ⇒ 声源→听点方向为 +X = [1, 0, 0]
+    let scene = Scene {
+        listener: [3.0, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s".into(),
+            pos: [1.0, 1.5, 1.25],
+            gain_db: 0.0,
+        }],
+    };
+    let fs = 48000.0;
+    let block = 128;
+    let map = hrtf();
+
+    let direct_energy = |aim: [f64; 3]| -> f64 {
+        let mut eng = BinauralEngine::new_with_source(&b, &scene, &map, 0, fs, block, &dir, aim)
+            .expect("engine");
+        let mut x = vec![0.0f32; block];
+        x[0] = 1.0;
+        let (l0, r0) = eng.render_block(&x, Quat::IDENTITY);
+        let (l1, r1) = eng.render_block(&vec![0.0f32; block], Quat::IDENTITY);
+        let mut e = 0.0f64;
+        for &v in l0.iter().chain(r0.iter()).chain(l1.iter()).chain(r1.iter()) {
+            e += (v as f64) * (v as f64);
+        }
+        e
+    };
+
+    let e_front = direct_energy([1.0, 0.0, 0.0]);   // 朝 +X 正对听者（0° = 0 dB）
+    let e_back = direct_energy([-1.0, 0.0, 0.0]);   // 朝 -X 背对听者（180° = -24 dB）
+    // 朝 -Y 看时，右手系左侧是 +X（听者在 +X ⇒ az = +90° = -3 dB）
+    let e_left = direct_energy([0.0, -1.0, 0.0]);
+    // 朝 +Y 看时，右手系右侧是 +X（听者在 +X ⇒ az = -90° = -18 dB）
+    let e_right = direct_energy([0.0, 1.0, 0.0]);
+
+    let fb_db = 10.0 * (e_front / e_back.max(1e-30)).log10();
+    let lr_db = 10.0 * (e_left / e_right.max(1e-30)).log10();
+    println!("前后比 = {fb_db:+.2} dB（预期 ~+24 dB），左右比 = {lr_db:+.2} dB（预期 ~+15 dB）");
+    assert!(fb_db > 15.0, "直达指向性前后方向反了！前后比仅 {fb_db:+.2} dB");
+    assert!(lr_db > 8.0, "指向性局部方位角手性错误！左右比仅 {lr_db:+.2} dB");
+}
+
+/// **Phase A 门禁 (`P1-9`)**：`record_short == true` 的 `band_summary` 不得将不可信 `t30_s` 喂给晚期混响。
+#[test]
+fn record_short_band_summary_not_fed_as_t30() {
+    use rart_core::bundle::BandSummary;
+    let mut b = box_bundle();
+    b.poles.band_summary = vec![
+        BandSummary {
+            band_hz: 125.0,
+            method: "edc".into(),
+            count: 4,
+            t30_s: Some(0.42), // 不可信的短记录 T30
+            t20_s: None,
+            edt_s: None,
+            fit_rms_db: Some(0.5),
+            record_short: true,
+            tail_db: Some(-18.0),
+        },
+        BandSummary {
+            band_hz: 250.0,
+            method: "edc".into(),
+            count: 4,
+            t30_s: Some(0.90),
+            t20_s: Some(1.10),
+            edt_s: None,
+            fit_rms_db: Some(0.3),
+            record_short: true,
+            tail_db: Some(-28.0),
+        },
+    ];
+    let (t, methods, ok) = rart_spatial::align_band_t60(&b, rart_core::Convention::default());
+    assert!(t[0].is_nan(), "record_short 且无 t20 时应退回 NaN（Sabine），实得 {}", t[0]);
+    assert_eq!(methods[0], "fallback-sabine");
+    assert!((t[1] - 1.10).abs() < 1e-12, "record_short 且有 t20 时应退回 t20=1.10，实得 {}", t[1]);
+    assert_eq!(methods[1], "EDC-t20-short");
+    assert!(!ok, "含 record_short 频带不得标记为可验收");
+}
+
+/// **Phase A 门禁 (`S-P0-4`)**：48 kHz HRTF 在 44.1 kHz 与 96 kHz 设备采样率下自动重采样且正常工作。
+#[test]
+fn engine_auto_resamples_hrtf_at_44100_and_96000() {
+    let b = box_bundle();
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s".into(),
+            pos: [2.0, 2.5, 1.25], // 正左方 (+Y)
+            gain_db: 0.0,
+        }],
+    };
+    let map = hrtf();
+    for fs in [44100.0f64, 96000.0f64] {
+        let mut eng = BinauralEngine::new(&b, &scene, &map, 0, fs, 128).expect("engine");
+        assert!(
+            eng.diag.warnings.iter().any(|w| w.contains("自动窗控 sinc 重采样")),
+            "fs={fs} 应在诊断中提示 HRTF 自动重采样：{:?}",
+            eng.diag.warnings
+        );
+        let x = noise(128 * 16, 0xBEEF);
+        let (mut el, mut er) = (0.0f64, 0.0f64);
+        for ch in x.chunks(128) {
+            let (l, r) = eng.render_block(ch, Quat::IDENTITY);
+            assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
+            el += l.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+            er += r.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        }
+        let ild = 10.0 * (el / er.max(1e-30)).log10();
+        println!("fs={fs}: 左侧声源 ILD={ild:+.2} dB");
+        assert!(ild > 1.0, "fs={fs} 下左侧声源应左耳更响，实得 ILD={ild:+.2} dB");
+    }
+}
