@@ -91,3 +91,7 @@ cargo run --release --features realtime -- play \
 ```
 rart-spatial → rart-core（features: render, hrtf, pose, runtime；现在是 path 依赖）
 ```
+
+## 许可证（License）
+
+本项目采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 强传染性开源协议发布，详见 [LICENSE](LICENSE)。任何分发或基于本项目的衍生作品均须遵循 GPL-3.0 条款公开相应源代码。

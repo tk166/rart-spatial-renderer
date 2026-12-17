@@ -2,6 +2,8 @@
 name = "rart-spatial"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tk166/rart-spatial-render"
 description = "RART Spatial Audio —— 实时房间声学 + HRTF 渲染、头追、3D 场景漫游"
 readme = "README.md"
 publish = false
