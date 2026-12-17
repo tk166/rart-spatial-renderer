@@ -39,6 +39,7 @@ pub use realtime::{
 };
 pub use scene::{Scene, Source};
 pub use tracker::{
-    parse_tracker_jsonl_line, BackendConfig, BackendTelemetry, HeadTrackerBackend, TrackerCommand,
-    TrackerConfig, TrackerEvent, TrackerHandle, TrackerProcessor, TrackerSnapshot,
+    parse_tracker_jsonl_line, AutoYawRecenterConfig, BackendConfig, BackendTelemetry,
+    HeadTrackerBackend, TrackerCommand, TrackerConfig, TrackerEvent, TrackerHandle,
+    TrackerProcessor, TrackerSnapshot,
 };

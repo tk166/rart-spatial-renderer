@@ -47,7 +47,7 @@ fn usage_text() -> &'static str {
      \x20                       --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
      \x20                      [--calibration <cal.json>] [--mount-ypr <y,p,r>]\n\
      \x20                      [--calibrate-wizard] [--calibrate-bias-s <sec>] [--calibrate-mount]\n\
-     \x20                      [--face-source] [--save-calibration <cal.json>]\n\
+     \x20                      [--face-source] [--auto-yaw-recenter] [--save-calibration <cal.json>]\n\
      \x20                      [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
      \x20                      [--loop] [--device <name>] [--duration-s <sec>]\n\
      \n\
@@ -122,18 +122,22 @@ fn wait_enter_sync(prompt: &str) -> Result<(), String> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
-    std::io::stdin()
+    let n = std::io::stdin()
         .read_line(&mut line)
         .map_err(|e| format!("读取终端输入失败: {e}"))?;
+    if n == 0 {
+        return Err("标准输入已关闭（EOF），退出交互式标定".into());
+    }
     Ok(())
 }
 
-fn spawn_wait_enter() -> std::sync::mpsc::Receiver<()> {
+/// 返回 `Ok(true)` 表示用户按下回车，`Ok(false)` 表示 stdin EOF。
+fn spawn_wait_enter() -> std::sync::mpsc::Receiver<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        let _ = tx.send(());
+        let ok = matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0);
+        let _ = tx.send(ok);
     });
     rx
 }
@@ -192,6 +196,7 @@ fn run_interactive_imu_calibration(
         stat.start(stationary_s, true, 0.0);
         let mut evs = Vec::with_capacity(64);
         let mut last_print = Instant::now();
+        let mut last_sample = Instant::now();
         let mut ok_flag = None;
 
         while ok_flag.is_none() {
@@ -206,6 +211,7 @@ fn run_interactive_imu_calibration(
                     ..
                 } = ev
                 {
+                    last_sample = Instant::now();
                     if let Some(ok) =
                         stat.feed(head_us as f64 * 1e-6, accel_g, gyro_dps, temp_c, &mut profile)
                     {
@@ -213,6 +219,9 @@ fn run_interactive_imu_calibration(
                         break;
                     }
                 }
+            }
+            if last_sample.elapsed() > Duration::from_secs(5) {
+                return Err("步骤 1 超过 5 s 未收到 IMU 样本（串口可能已断开）".into());
             }
             if last_print.elapsed() >= Duration::from_millis(120) {
                 if let CalibrationStatus::Collecting { progress, samples } = stat.status() {
@@ -257,8 +266,10 @@ fn run_interactive_imu_calibration(
 
         println!("  👉 现在请【先向前低头约 30° 再抬回正前方】，动作完成后按【回车】结束采集...");
         loop {
-            if enter_rx.try_recv().is_ok() {
-                break;
+            match enter_rx.try_recv() {
+                Ok(true) => break,
+                Ok(false) => return Err("标准输入已关闭（EOF），退出交互式标定".into()),
+                Err(_) => {}
             }
             evs.clear();
             backend.poll(Duration::from_millis(50), &mut evs)?;
@@ -330,8 +341,10 @@ fn run_interactive_imu_calibration(
     let mut last_ypr = [0.0f64; 3];
 
     loop {
-        if enter_rx.try_recv().is_ok() {
-            break;
+        match enter_rx.try_recv() {
+            Ok(true) => break,
+            Ok(false) => return Err("标准输入已关闭（EOF），退出交互式标定".into()),
+            Err(_) => {}
         }
         evs.clear();
         backend.poll(Duration::from_millis(50), &mut evs)?;
@@ -645,7 +658,14 @@ fn cmd_play(args: &[String]) -> i32 {
             "--device", "--duration-s", "--imu", "--imu-bin", "--tracker-config",
             "--calibration", "--mount-ypr", "--calibrate-bias-s", "--save-calibration",
         ],
-        &["--pose-stdin", "--loop", "--calibrate-mount", "--calibrate-wizard", "--face-source"],
+        &[
+            "--pose-stdin",
+            "--loop",
+            "--calibrate-mount",
+            "--calibrate-wizard",
+            "--face-source",
+            "--auto-yaw-recenter",
+        ],
     ) {
         eprintln!("❌ {e}");
         return 2;
@@ -659,7 +679,7 @@ fn cmd_play(args: &[String]) -> i32 {
              \x20      --pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
              \x20     [--calibration <cal.json>] [--mount-ypr <y,p,r>] [--calibrate-wizard]\n\
              \x20     [--calibrate-bias-s <sec>] [--calibrate-mount] [--face-source]\n\
-             \x20     [--save-calibration <cal.json>]\n\
+             \x20     [--auto-yaw-recenter] [--save-calibration <cal.json>]\n\
              \x20     [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
              \x20     [--loop] [--device <name>] [--duration-s <sec>]"
         );
@@ -719,6 +739,7 @@ fn cmd_play(args: &[String]) -> i32 {
     let calibrate_mount = args.iter().any(|a| a == "--calibrate-mount");
     let calibrate_wizard = args.iter().any(|a| a == "--calibrate-wizard");
     let face_source = args.iter().any(|a| a == "--face-source");
+    let auto_yaw_recenter = args.iter().any(|a| a == "--auto-yaw-recenter");
     let source_yaw_deg = if let Some(s) = scene.sources.get(src_idx) {
         (s.pos[1] - scene.listener[1])
             .atan2(s.pos[0] - scene.listener[0])
@@ -820,6 +841,9 @@ fn cmd_play(args: &[String]) -> i32 {
             tcfg.recenter_on_start = true;
         } else if arg(args, "--yaw-deg").is_some() {
             tcfg.reference_yaw_deg = yaw;
+        }
+        if auto_yaw_recenter {
+            tcfg.auto_yaw_recenter.enabled = true;
         }
         if let Some(save_p) = arg(args, "--save-calibration") {
             tcfg.save_calibration_on_exit = Some(save_p.to_string());

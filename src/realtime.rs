@@ -98,6 +98,8 @@ struct PoseClockSync {
     base_offset_us: i128,
     /// 慢速一阶 PLL 累加修正量（µs），吸收音频 DAC 晶振与壁钟/IMU 之间的 20..100 ppm 长期漂移。
     pll_corr_us: f64,
+    /// 连续落入 `[0.5 s, 2.0 s]` 大误差区的批次数（消除永久失锁死区，REV-P1-3）。
+    oob_batches: u32,
 }
 
 impl PoseClockSync {
@@ -106,11 +108,21 @@ impl PoseClockSync {
             anchored: false,
             base_offset_us: 0,
             pll_corr_us: 0.0,
+            oob_batches: 0,
         }
     }
 
     #[inline]
-    fn observe_batch(&mut self, audio_now_us: u64, first_t: u64, last_t: u64, count: usize) {
+    fn reanchor(&mut self, audio_now_us: u64, target_t_us: u64) {
+        self.base_offset_us = target_t_us as i128 - audio_now_us as i128;
+        self.pll_corr_us = 0.0;
+        self.oob_batches = 0;
+        self.anchored = true;
+    }
+
+    /// 返回 `true` 表示本批触发了重锚（调用方应同步清空 `PoseTracker` 历史队列）。
+    #[inline]
+    fn observe_batch(&mut self, audio_now_us: u64, first_t: u64, last_t: u64, count: usize) -> bool {
         if !self.anchored {
             // 首批起点接近 0（静态/回放/预填轨迹）时锚定到 first_t 保持从头回放；
             // 若起点远大于当前音频时钟（例如外部 IMU 设备运行时间或 Unix epoch µs），直接锚定到最新帧 last_t。
@@ -119,23 +131,32 @@ impl PoseClockSync {
             } else {
                 last_t
             };
-            self.base_offset_us = anchor_t as i128 - audio_now_us as i128;
-            self.pll_corr_us = 0.0;
-            self.anchored = true;
-            return;
+            self.reanchor(audio_now_us, anchor_t);
+            return false;
         }
-        let predicted = (audio_now_us as i128 + self.base_offset_us) as f64 + self.pll_corr_us;
         let err_us = (last_t as i128 - (audio_now_us as i128 + self.base_offset_us)) as f64
             - self.pll_corr_us;
-        let _ = predicted;
         if err_us.abs() > 2_000_000.0 {
             // > 2 s 跳变（例如外部 IMU 重启/重新校时）：立即重锚定
-            self.base_offset_us = last_t as i128 - audio_now_us as i128;
-            self.pll_corr_us = 0.0;
-        } else if count <= 128 && err_us.abs() < 500_000.0 {
-            // 慢速一阶锁相：每批限幅 ±50 µs，抑制到达抖动同时平滑消除晶振漂移
-            // 放宽至 count <= 128 以兼容 1615 Hz 原始流与 1024 样本（21.3 ms）大回调块
-            self.pll_corr_us += (err_us * 0.005).clamp(-50.0, 50.0);
+            self.reanchor(audio_now_us, last_t);
+            true
+        } else if err_us.abs() >= 500_000.0 {
+            // REV-P1-3：消除 `[0.5 s, 2.0 s]` 永久失锁死区，连续 ≥5 批偏离即重锚
+            self.oob_batches = self.oob_batches.saturating_add(1);
+            if self.oob_batches >= 5 {
+                self.reanchor(audio_now_us, last_t);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.oob_batches = 0;
+            if count <= 128 {
+                // 慢速一阶锁相：每批限幅 ±50 µs，抑制到达抖动同时平滑消除晶振漂移
+                // 放宽至 count <= 128 以兼容 1615 Hz 原始流与 1024 样本（21.3 ms）大回调块
+                self.pll_corr_us += (err_us * 0.005).clamp(-50.0, 50.0);
+            }
+            false
         }
     }
 
@@ -232,11 +253,21 @@ impl RealtimeCallback {
         let mut drained = 0usize;
         let mut first_t = 0u64;
         let mut last_t = 0u64;
+        let mut last_q = Quat::IDENTITY;
+        let mut rewound = false;
         while let Some(s) = self.pose_rx.try_pop() {
+            // REV-P1-3：检测外部位姿源时间戳倒退归零（> 0.5 s 倒跳），立即清空旧队列防止冻结
+            if let Some(prev) = self.tracker.queue.newest() {
+                if s.t_us.saturating_add(500_000) < prev.t_us {
+                    self.tracker.reset_timebase();
+                    rewound = true;
+                }
+            }
             if drained == 0 {
                 first_t = s.t_us;
             }
             last_t = s.t_us;
+            last_q = s.q;
             self.tracker.queue.push(s.t_us, s.q);
             while self.tracker.queue.span_us() > 4_000_000 && self.tracker.queue.len() > 2 {
                 self.tracker.queue.drop_oldest();
@@ -246,7 +277,12 @@ impl RealtimeCallback {
         if drained > 0 {
             self.stats.poses_consumed.fetch_add(drained as u64, Ordering::Relaxed);
             let audio_now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
-            self.clock_sync.observe_batch(audio_now_us, first_t, last_t, drained);
+            if rewound {
+                self.clock_sync.reanchor(audio_now_us, last_t);
+            } else if self.clock_sync.observe_batch(audio_now_us, first_t, last_t, drained) {
+                self.tracker.reset_timebase();
+                self.tracker.queue.push(last_t, last_q);
+            }
         }
 
         let mut written = 0usize;
@@ -780,18 +816,22 @@ pub mod cpal_out {
                     } => {
                         let q = tcfg
                             .calibration
-                            .apply_fused_pose(Quat::from_ypr_deg(yaw_deg, pitch_deg, roll_deg));
+                            .apply_fused_pose(Quat::from_ypr_deg(yaw_deg, pitch_deg, roll_deg))
+                            .yaw_offset(tcfg.reference_yaw_deg);
                         let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
                         pose_tx.dropped_count()
                     }
                     crate::tracker::BackendConfig::Orbit { dps } => {
                         while !stop_prod.load(Ordering::Acquire) {
                             let t_us = start.elapsed().as_micros() as u64;
-                            let q = tcfg.calibration.apply_fused_pose(Quat::from_ypr_deg(
-                                dps * (t_us as f64 * 1e-6),
-                                0.0,
-                                0.0,
-                            ));
+                            let q = tcfg
+                                .calibration
+                                .apply_fused_pose(Quat::from_ypr_deg(
+                                    dps * (t_us as f64 * 1e-6),
+                                    0.0,
+                                    0.0,
+                                ))
+                                .yaw_offset(tcfg.reference_yaw_deg);
                             let _ = pose_tx.try_push(PoseStamp { t_us, q });
                             std::thread::sleep(Duration::from_millis(2));
                         }
@@ -801,7 +841,10 @@ pub mod cpal_out {
                         if let Ok(rp) = crate::pose::ReplayPose::from_jsonl(path) {
                             while !stop_prod.load(Ordering::Acquire) {
                                 let t_us = start.elapsed().as_micros() as u64;
-                                let q = tcfg.calibration.apply_fused_pose(rp.at(t_us).q);
+                                let q = tcfg
+                                    .calibration
+                                    .apply_fused_pose(rp.at(t_us).q)
+                                    .yaw_offset(tcfg.reference_yaw_deg);
                                 let _ = pose_tx.try_push(PoseStamp { t_us, q });
                                 if rp.finished(t_us) {
                                     break;
@@ -815,7 +858,27 @@ pub mod cpal_out {
                 },
             }
         });
-        let _ = &tracker_handle;
+        // Open-3：非 stdin 位姿模式下监听终端回车 / `r`，支持软件快捷一键平滑回中（遇 EOF 立即退出防死循环）
+        if let Some(h_kb) = tracker_handle.clone().filter(|_| !is_stdin) {
+            let stop_kb = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                while !stop_kb.load(Ordering::Acquire) {
+                    line.clear();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let cmd = line.trim();
+                            if cmd.is_empty() || cmd.eq_ignore_ascii_case("r") {
+                                let _ = h_kb.recenter();
+                                println!("  ↺ 已触发软件回中（正对声源）");
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         stream.play().map_err(|e| format!("启动音频流失败: {e}"))?;
 

@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use rart_core::pose::driver::Link;
@@ -188,10 +189,11 @@ pub fn autodetect_rp2040_port() -> Result<PathBuf, String> {
         return Err("未发现 /dev/cu.usbmodem* 串口设备（请检查接收板 D2 USB 连接）".into());
     }
     for p in &cands {
+        // 先持有打开的 fd 再调 `stty -f`，避免 macOS USB CDC 关闭再重开时重置 termios
+        let Ok(mut f) = File::open(p) else { continue };
         if configure_tty_raw_timeout(p).is_err() {
             continue;
         }
-        let Ok(mut f) = File::open(p) else { continue };
         let mut link = Link::new();
         let mut buf = [0u8; 4096];
         let t0 = Instant::now();
@@ -234,12 +236,11 @@ impl Rp2040SerialBackend {
         let path = if port_spec.eq_ignore_ascii_case("auto") || port_spec.is_empty() {
             autodetect_rp2040_port()?
         } else {
-            let p = PathBuf::from(&port_spec);
-            configure_tty_raw_timeout(&p)?;
-            p
+            PathBuf::from(&port_spec)
         };
         let file = File::open(&path)
             .map_err(|e| format!("打开串口 {} 失败: {e}", path.display()))?;
+        configure_tty_raw_timeout(&path)?;
         let name = format!("rp2040_serial:{}", path.display());
         let now = Instant::now();
         Ok(Self {
@@ -259,14 +260,15 @@ impl Rp2040SerialBackend {
         let path = if self.port_spec.eq_ignore_ascii_case("auto") || self.port_spec.is_empty() {
             autodetect_rp2040_port().ok()
         } else {
-            let p = PathBuf::from(&self.port_spec);
-            configure_tty_raw_timeout(&p).ok().map(|()| p)
+            Some(PathBuf::from(&self.port_spec))
         };
         if let Some(p) = path {
             if let Ok(f) = File::open(&p) {
-                self.name = format!("rp2040_serial:{}", p.display());
-                self.active_path = Some(p);
-                self.file = Some(f);
+                if configure_tty_raw_timeout(&p).is_ok() {
+                    self.name = format!("rp2040_serial:{}", p.display());
+                    self.active_path = Some(p);
+                    self.file = Some(f);
+                }
             }
         }
     }
@@ -340,9 +342,14 @@ impl HeadTrackerBackend for Rp2040SerialBackend {
 }
 
 /// 开放 JSONL 标准输入后端（可无缝对接 `mousepods` / AirPods Pro CoreMotion / OSC 桥接脚本）。
+///
+/// 采用独立后台读行线程 + `recv_timeout`（`Open-4`），上游桥接进程静默断流时按 `timeout`
+/// 及时返回空批次，驱动上层 `TrackerProcessor::tick_silence` 切入 `Frozen(Stale)`。
 pub struct JsonlStdinBackend {
     start: Instant,
+    rx: Receiver<Option<(String, Instant)>>,
     lines_read: u64,
+    eof: bool,
 }
 
 impl Default for JsonlStdinBackend {
@@ -353,9 +360,45 @@ impl Default for JsonlStdinBackend {
 
 impl JsonlStdinBackend {
     pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match lock.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some((line.clone(), Instant::now()))).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         Self {
             start: Instant::now(),
+            rx,
             lines_read: 0,
+            eof: false,
+        }
+    }
+
+    fn push_line(&mut self, line: &str, arrival: Instant, out: &mut Vec<TrackerEvent>) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+        let elapsed = arrival.saturating_duration_since(self.start);
+        let host_ns = elapsed.as_nanos() as u64;
+        let fallback_us = elapsed.as_micros() as u64;
+        if let Ok(ev) = parse_tracker_jsonl_line(trimmed, fallback_us, host_ns) {
+            self.lines_read += 1;
+            out.push(ev);
         }
     }
 }
@@ -365,28 +408,36 @@ impl HeadTrackerBackend for JsonlStdinBackend {
         "jsonl_stdin"
     }
 
-    fn poll(&mut self, _timeout: Duration, out: &mut Vec<TrackerEvent>) -> Result<bool, String> {
-        let stdin = std::io::stdin();
-        let mut line = String::new();
-        let n = stdin
-            .lock()
-            .read_line(&mut line)
-            .map_err(|e| format!("读取 stdin 失败: {e}"))?;
-        if n == 0 {
+    fn poll(&mut self, timeout: Duration, out: &mut Vec<TrackerEvent>) -> Result<bool, String> {
+        if self.eof {
             return Ok(false);
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return Ok(true);
+        match self.rx.recv_timeout(timeout) {
+            Ok(Some((line, at))) => {
+                self.push_line(&line, at, out);
+                // 有界排空同批到达的剩余行，避免积压
+                for _ in 0..63 {
+                    match self.rx.try_recv() {
+                        Ok(Some((l, t))) => self.push_line(&l, t, out),
+                        Ok(None) => {
+                            self.eof = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                Ok(true)
+            }
+            Ok(None) => {
+                self.eof = true;
+                Ok(false)
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(true),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.eof = true;
+                Ok(false)
+            }
         }
-        let elapsed = self.start.elapsed();
-        let host_ns = elapsed.as_nanos() as u64;
-        let fallback_us = elapsed.as_micros() as u64;
-        if let Ok(ev) = parse_tracker_jsonl_line(trimmed, fallback_us, host_ns) {
-            self.lines_read += 1;
-            out.push(ev);
-        }
-        Ok(true)
     }
 }
 

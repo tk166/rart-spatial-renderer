@@ -18,18 +18,47 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rart_core::pose::anchor::{quality, AnchorConfig, YawAnchor};
+use rart_core::pose::anchor::{quality, wrap180, AnchorConfig, YawAnchor};
 use rart_core::pose::fusion::{Fusion, FusionConfig};
-use rart_core::pose::math::{Quat, Vec3};
+use rart_core::pose::math::{norm, Quat, Vec3};
+use rart_core::pose::mode::{ModeOut, ModeSelector, ModeSelectorConfig, TrackMode};
 #[cfg(test)]
-use rart_core::pose::mode::{DegradeReason, TrackMode};
-use rart_core::pose::mode::{ModeOut, ModeSelector, ModeSelectorConfig};
+use rart_core::pose::mode::DegradeReason;
 use rart_core::pose::translate::{LeakyPosition, TranslateConfig};
 use rart_core::pose::RxStats;
 use rart_core::runtime::PoseStamp;
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{CalibrationProfile, CalibrationStatus, LiveBiasTracker, StationaryCalibrator};
+
+/// 可选：Apple/AOSP 风格平视慢速水平零位自校准配置（`PLAN24 §15.3 Open-3`）。
+///
+/// 与 `YawAnchor` 解耦：仅在头部回到近似平视（`|pitch| <= max_pitch_deg`）且保持小幅活动超过
+/// `hold_s` 秒后，以极慢速率（默认 `2.0 dps`）把水平零位拉回正前方；低头打字或短时转头时完全锁定世界系。
+/// 接入绝对光学锚（Phase 4）或需严格世界锁定时可直接设 `enabled = false`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoYawRecenterConfig {
+    pub enabled: bool,
+    pub hold_s: f64,
+    pub max_pitch_deg: f64,
+    pub max_gyro_dps: f64,
+    pub rate_dps: f64,
+    pub deadband_deg: f64,
+}
+
+impl Default for AutoYawRecenterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hold_s: 8.0,
+            max_pitch_deg: 20.0,
+            max_gyro_dps: 6.0,
+            rate_dps: 2.0,
+            deadband_deg: 2.0,
+        }
+    }
+}
 
 /// 可序列化的头追配置文件（JSON，供 `--tracker-config <file.json>` 与未来 GUI 配置持久化）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,8 +71,11 @@ pub struct TrackerConfig {
     pub calibration: CalibrationProfile,
     /// 是否在静止窗口内持续慢速跟踪三轴陀螺温漂（默认 true）。
     pub live_3axis_bias_tracking: bool,
-    /// 是否启用 AOSP+VQF 自动静止回中（默认 true）。
+    /// 是否启用 AOSP+VQF 静止检测与自动锚定标记（默认 true）。
     pub auto_recenter: bool,
+    /// 可选：平视慢速水平零位自校准（`Open-3`，默认关闭，可按需开启）。
+    #[serde(default)]
+    pub auto_yaw_recenter: AutoYawRecenterConfig,
     /// 断流判定超时（ms，默认 50 ms，对齐 `PLAN24 §5.8`）。
     pub freshness_timeout_ms: f64,
     /// 是否启用 6DoF 漏积分平移（默认 false，且启用时严格执行 `PLAN19 R12` 启动 40 s 静默门控）。
@@ -81,6 +113,7 @@ impl Default for TrackerConfig {
             calibration: CalibrationProfile::default(),
             live_3axis_bias_tracking: true,
             auto_recenter: true,
+            auto_yaw_recenter: AutoYawRecenterConfig::default(),
             freshness_timeout_ms: 50.0,
             enable_translation: false,
             translation_warmup_s: 40.0,
@@ -355,6 +388,7 @@ pub struct TrackerProcessor {
     last_quality: u8,
     last_error: Option<String>,
     start_recentered: bool,
+    level_hold_s: f64,
 }
 
 impl TrackerProcessor {
@@ -368,7 +402,13 @@ impl TrackerProcessor {
             accel_tilt_tau_s: cfg.accel_tilt_tau_s,
             ..Default::default()
         });
-        let mut anchor = YawAnchor::new(AnchorConfig::default());
+        // REV-P1-1：启用体坐标系三轴零偏跟踪时关闭 YawAnchor 的 Z 轴重复一阶估偏，
+        // 避免双级联 τ=2 s 低通在 t=4 s 产生 +13.5% 过冲。
+        let mut anchor_cfg = AnchorConfig::default();
+        if cfg.live_3axis_bias_tracking {
+            anchor_cfg.bias_tau_s = 0.0;
+        }
+        let mut anchor = YawAnchor::new(anchor_cfg);
         anchor.auto_enabled = cfg.auto_recenter;
 
         let mode = ModeSelector::new(ModeSelectorConfig {
@@ -416,6 +456,7 @@ impl TrackerProcessor {
             last_quality: 0,
             last_error: None,
             start_recentered: false,
+            level_hold_s: 0.0,
         };
         let handle = TrackerHandle { cmd_tx, snapshot };
         (proc, handle)
@@ -455,15 +496,18 @@ impl TrackerProcessor {
             }
             TrackerCommand::SetMountYpr { ypr_deg } => {
                 self.calibration.mount_ypr_deg = ypr_deg;
+                self.anchor.yaw_bias_dps = 0.0;
             }
             TrackerCommand::SetGyroBias { bias_dps } => {
                 self.calibration.gyro_bias_dps = bias_dps;
+                self.anchor.yaw_bias_dps = 0.0;
             }
             TrackerCommand::SetExplicitFreeze { frozen } => {
                 self.mode.set_explicit_freeze(frozen);
             }
             TrackerCommand::SetAutoRecenter { enabled } => {
                 self.anchor.auto_enabled = enabled;
+                self.cfg.auto_yaw_recenter.enabled = enabled;
             }
             TrackerCommand::SaveCalibration { path } => {
                 if let Err(e) = self.calibration.to_json_file(&path) {
@@ -580,15 +624,35 @@ impl TrackerProcessor {
                         .update_if_still(true, gyro_dps, dt_s, &mut self.calibration);
                 }
 
-                if let Some(lock_deg) = a_out.lock_yaw_ref_deg {
-                    self.fusion.set_yaw_to(lock_deg);
+                // REV-P0-3 + Open-1：单通道施加 YawAnchor 限速回中步进（绝不与 lock_yaw_ref_deg 双通道冲突）
+                if a_out.offset_step_deg != 0.0 {
+                    self.fusion.yaw_offset_deg =
+                        wrap180(self.fusion.yaw_offset_deg + a_out.offset_step_deg);
                 }
-                // 若启用三轴实时零偏跟踪，仍叠加 anchor 残差以保持 AOSP/VQF 瞬时归零语义
                 let g_for_fusion = [g_head[0], g_head[1], g_head[2] - a_out.yaw_bias_dps];
                 self.fusion.step(g_for_fusion, a_head, Some(head_us));
                 if self.cfg.recenter_on_start && !self.start_recentered {
                     self.fusion.set_yaw_to(0.0);
                     self.start_recentered = true;
+                }
+
+                // Open-3：可选平视慢速水平零位自校准（与 YawAnchor 解耦，误差经 wrap180 包裹）
+                let ayr = &self.cfg.auto_yaw_recenter;
+                if ayr.enabled && !self.calibrator.is_active() && !self.anchor.recentring() {
+                    let (rel_yaw, pitch, _) = self.fusion.pose().to_ypr_deg();
+                    if pitch.abs() <= ayr.max_pitch_deg && norm(g_head) <= ayr.max_gyro_dps {
+                        self.level_hold_s += dt_s;
+                        if self.level_hold_s >= ayr.hold_s && rel_yaw.abs() > ayr.deadband_deg {
+                            let err = wrap180(-rel_yaw);
+                            let step = (ayr.rate_dps * dt_s).min(err.abs()).copysign(err);
+                            self.fusion.yaw_offset_deg =
+                                wrap180(self.fusion.yaw_offset_deg + step);
+                        }
+                    } else {
+                        self.level_hold_s = 0.0;
+                    }
+                } else {
+                    self.level_hold_s = 0.0;
                 }
 
                 // 4) 可选 6DoF 平移（严格遵守 PLAN19 R12：启动 40 s 内不输出平移）
@@ -608,7 +672,13 @@ impl TrackerProcessor {
                 self.last_mode_out = Some(mo);
                 self.last_quality = a_out.quality;
 
-                self.maybe_emit(head_us, mo.q)
+                // 首帧 Static 保持在 reference_yaw_deg，防止 --face-source 开机瞬间从 0° 猛甩至声源方向
+                let q_emit = if mo.mode == TrackMode::Static {
+                    Quat::from_ypr_deg(self.cfg.reference_yaw_deg, 0.0, 0.0)
+                } else {
+                    mo.q
+                };
+                self.maybe_emit(head_us, q_emit)
             }
             TrackerEvent::FusedPose {
                 t_us,
@@ -634,7 +704,12 @@ impl TrackerProcessor {
                 self.last_mode_out = Some(mo);
                 self.last_quality = q_flags;
 
-                self.maybe_emit(t_us, mo.q)
+                let q_emit = if mo.mode == TrackMode::Static {
+                    Quat::from_ypr_deg(self.cfg.reference_yaw_deg, 0.0, 0.0)
+                } else {
+                    mo.q
+                };
+                self.maybe_emit(t_us, q_emit)
             }
         }
     }
@@ -915,5 +990,140 @@ mod tests {
         let yaw_err = (y.abs() - 180.0).abs();
         assert!(yaw_err < 0.5, "校准后应正对 180° 声源，实得 yaw={y:.2}°");
         assert!(p.abs() < 0.5 && r.abs() < 0.5, "倾角应水平归零，实得 pitch={p:.2}°, roll={r:.2}°");
+    }
+
+    #[test]
+    fn sw1_recenter_actually_moves_yaw_and_never_reverts_and_bias_does_not_overshoot() {
+        let cfg = TrackerConfig {
+            output_hz: 200.0,
+            live_3axis_bias_tracking: true,
+            auto_recenter: true,
+            reference_yaw_deg: 180.0,
+            recenter_on_start: true,
+            ..Default::default()
+        };
+        let (mut proc, _handle) = TrackerProcessor::new(cfg);
+
+        // 1) REV-P1-1：施加 0.6 dps 纯 Z 零偏并静止 15 s，单真源零偏跟踪不得出现 +13.5% 过冲
+        let true_bz = 0.6f64;
+        let dt_us = 2_000u64; // 500 Hz
+        let mut head_us = 0u64;
+        let mut max_est_bz = 0.0f64;
+        for _ in 0..7500 {
+            head_us += dt_us;
+            let _ = proc.process_event(TrackerEvent::RawImu {
+                head_us,
+                dt_us: dt_us as u32,
+                accel_g: [0.0, 0.0, 1.0],
+                gyro_dps: [0.0, 0.0, true_bz],
+                temp_c: Some(25.0),
+                host_ns: head_us * 1000,
+            });
+            max_est_bz = max_est_bz.max(proc.calibration().gyro_bias_dps[2]);
+        }
+        assert!(
+            max_est_bz <= true_bz + 0.02,
+            "静止零偏估计不应出现级联过冲（真值 {true_bz}，最大估计 {max_est_bz:.4}）"
+        );
+
+        // 2) 转头 +45°（1 s × 45 dps），然后按 SW1 触发 RecenterRequested，再静止 20 s
+        for _ in 0..500 {
+            head_us += dt_us;
+            let _ = proc.process_event(TrackerEvent::RawImu {
+                head_us,
+                dt_us: dt_us as u32,
+                accel_g: [0.0, 0.0, 1.0],
+                gyro_dps: [0.0, 0.0, 45.0 + true_bz],
+                temp_c: Some(25.0),
+                host_ns: head_us * 1000,
+            });
+        }
+        let _ = proc.process_event(TrackerEvent::RecenterRequested);
+
+        let mut last_st = None;
+        for _ in 0..10_000 {
+            // 20 s 静止
+            head_us += dt_us;
+            if let Some(st) = proc.process_event(TrackerEvent::RawImu {
+                head_us,
+                dt_us: dt_us as u32,
+                accel_g: [0.0, 0.0, 1.0],
+                gyro_dps: [0.0, 0.0, true_bz],
+                temp_c: Some(25.0),
+                host_ns: head_us * 1000,
+            }) {
+                last_st = Some(st);
+            }
+        }
+        let st = last_st.expect("应产出回中后姿态");
+        let yaw_err = wrap180(st.q.to_ypr_deg().0 - 180.0).abs();
+        assert!(
+            yaw_err < 1.5,
+            "SW1 回中并静止 20 s 后应稳定正对 180° 声源且不撤销，实测误差 {yaw_err:.2}°"
+        );
+    }
+
+    #[test]
+    fn open3_auto_yaw_recenter_holds_when_pitched_down_and_recenters_when_level() {
+        let mut cfg = TrackerConfig {
+            output_hz: 100.0,
+            live_3axis_bias_tracking: false,
+            reference_yaw_deg: 0.0,
+            ..Default::default()
+        };
+        cfg.auto_yaw_recenter = AutoYawRecenterConfig {
+            enabled: true,
+            hold_s: 2.0,
+            max_pitch_deg: 20.0,
+            max_gyro_dps: 6.0,
+            rate_dps: 10.0,
+            deadband_deg: 1.0,
+        };
+        let (mut proc, _handle) = TrackerProcessor::new(cfg);
+        let dt_us = 2_000u64;
+        let mut head_us = 0u64;
+
+        // 模拟偏航 20° + 低头 35°（打字姿势）保持 4 s ⇒ 绝不触发水平回中
+        let q_down = Quat::from_ypr_deg(20.0, 35.0, 0.0);
+        proc.fusion.q = q_down;
+        let a_down = q_down.rotate_inv([0.0, 0.0, 1.0]);
+        let mut last_y = 0.0;
+        for _ in 0..2000 {
+            head_us += dt_us;
+            if let Some(st) = proc.process_event(TrackerEvent::RawImu {
+                head_us,
+                dt_us: dt_us as u32,
+                accel_g: a_down,
+                gyro_dps: [0.0; 3],
+                temp_c: None,
+                host_ns: head_us * 1000,
+            }) {
+                last_y = st.q.to_ypr_deg().0;
+            }
+        }
+        assert!(
+            (last_y - 20.0).abs() < 1.0,
+            "低头 35° 打字期间不应触发平视自动回中，实得 yaw={last_y:.2}°"
+        );
+
+        // 抬头平视（pitch=0°, 仍偏 20°）保持 5 s ⇒ 超过 hold_s(2 s) 后平滑回中到 deadband 内
+        proc.fusion.q = Quat::from_ypr_deg(20.0, 0.0, 0.0);
+        for _ in 0..2500 {
+            head_us += dt_us;
+            if let Some(st) = proc.process_event(TrackerEvent::RawImu {
+                head_us,
+                dt_us: dt_us as u32,
+                accel_g: [0.0, 0.0, 1.0],
+                gyro_dps: [0.0; 3],
+                temp_c: None,
+                host_ns: head_us * 1000,
+            }) {
+                last_y = st.q.to_ypr_deg().0;
+            }
+        }
+        assert!(
+            last_y.abs() <= 1.5,
+            "抬头平视稳定后应平滑回中至死区内，实得 yaw={last_y:.2}°"
+        );
     }
 }

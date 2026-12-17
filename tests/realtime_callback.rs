@@ -661,3 +661,68 @@ fn airpods_fused_jsonl_through_tracker_with_mount_and_recenter() {
     assert_eq!(snap.recenter_count, 1);
     assert_eq!(snap.mode, "TRACKING");
 }
+
+#[test]
+fn clock_sync_recovers_from_1s_deadzone_step_and_timestamp_rewind_zero_alloc() {
+    let fs = 48000.0;
+    let block = 128;
+    let eng = make_engine(fs, block);
+    let (mut pose_tx, pose_rx) = pose_channel(512);
+    let stats = RealtimeStats::new();
+    let pcm = tone_pcm(48000, fs, 440.0);
+    let cfg = RealtimeConfig {
+        pose_buffer_us: 3000,
+        max_turn_dps: 800.0,
+        initial_pose: Quat::IDENTITY,
+        gain: 0.8,
+        looping: true,
+        tail_drain_s: 0.0,
+    };
+    let mut cb = RealtimeCallback::new(eng, pose_rx, pcm, cfg, stats);
+    let mut buf = vec![0.0f32; block * 2];
+
+    // 预热并在 t = 10_000_000 µs 建立初始锚定
+    let mut t_imu = 10_000_000u64;
+    for _ in 0..4 {
+        t_imu += 2667;
+        assert!(pose_tx.try_push(PoseStamp {
+            t_us: t_imu,
+            q: Quat::from_ypr_deg(10.0, 0.0, 0.0),
+        }));
+        cb.fill_interleaved(&mut buf, 2);
+    }
+
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
+
+    // 1) 注入 +1.0 s 偏移（恰好落入旧代码 [0.5 s, 2.0 s] 永久失锁死区）并转头到 +60°
+    t_imu += 1_000_000;
+    for _ in 0..20 {
+        t_imu += 2667;
+        let _ = pose_tx.try_push(PoseStamp {
+            t_us: t_imu,
+            q: Quat::from_ypr_deg(60.0, 0.0, 0.0),
+        });
+        cb.fill_interleaved(&mut buf, 2);
+    }
+    let err_1s = cb.current_pose().angle_to(Quat::from_ypr_deg(60.0, 0.0, 0.0));
+
+    // 2) 注入时间戳倒退归零（模拟外部源重启 t_us=0）并转头到 -45°
+    t_imu = 10_000;
+    for _ in 0..40 {
+        t_imu += 2667;
+        let _ = pose_tx.try_push(PoseStamp {
+            t_us: t_imu,
+            q: Quat::from_ypr_deg(-45.0, 0.0, 0.0),
+        });
+        cb.fill_interleaved(&mut buf, 2);
+    }
+    let err_rewind = cb.current_pose().angle_to(Quat::from_ypr_deg(-45.0, 0.0, 0.0));
+
+    COUNTING.with(|c| c.set(false));
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "时钟重锚/倒退恢复期间发生堆分配");
+    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "时钟重锚/倒退恢复期间发生堆释放");
+    assert!(err_1s < 2.0, "1.0 s 死区跳变应恢复锁相跟踪 +60°，实测误差 {err_1s:.2}°");
+    assert!(err_rewind < 2.0, "时间戳归零倒退应清空队列并跟踪 -45°，实测误差 {err_rewind:.2}°");
+}

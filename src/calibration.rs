@@ -237,6 +237,7 @@ pub struct PitchAxisCalibrator {
     first_stroke_vec: Vec3,
     first_stroke_peak_a: Vec3,
     first_stroke_peak_tilt: f64,
+    sum_a_perp_dt: Vec3,
     first_stroke_angle_deg: f64,
     total_path_deg: f64,
 }
@@ -274,6 +275,7 @@ impl PitchAxisCalibrator {
             first_stroke_vec: [0.0; 3],
             first_stroke_peak_a: z_s,
             first_stroke_peak_tilt: 0.0,
+            sum_a_perp_dt: [0.0; 3],
             first_stroke_angle_deg: 0.0,
             total_path_deg: 0.0,
         })
@@ -326,9 +328,18 @@ impl PitchAxisCalibrator {
                 } else {
                     wn
                 };
-                // 一旦主方向角速度明显反向且此前已低头 ≥8°，标记第一拍低头结束
+                // 一旦主方向角速度明显反向：
+                // - 若已低头 ≥8°，标记第一拍低头结束；
+                // - 若尚未达 8°（按键后的微小反向抽动），立即重置首拍状态，防止锁死后续真实低头（REV-P1-2）。
                 if self.first_stroke_angle_deg >= 8.0 && proj < -8.0 {
                     self.stroke_done = true;
+                } else if self.first_stroke_angle_deg < 8.0 && proj < -8.0 {
+                    self.stroke_started = false;
+                    self.first_stroke_vec = [0.0; 3];
+                    self.first_stroke_angle_deg = 0.0;
+                    self.first_stroke_peak_tilt = 0.0;
+                    self.first_stroke_peak_a = self.z_s;
+                    self.sum_a_perp_dt = [0.0; 3];
                 } else if proj > 0.0 {
                     for i in 0..3 {
                         self.first_stroke_vec[i] += dtheta[i];
@@ -343,6 +354,9 @@ impl PitchAxisCalibrator {
                             a_unit[1] - az * self.z_s[1],
                             a_unit[2] - az * self.z_s[2],
                         ];
+                        for i in 0..3 {
+                            self.sum_a_perp_dt[i] += a_perp[i] * dt_s;
+                        }
                         let tilt = norm(a_perp);
                         if tilt > self.first_stroke_peak_tilt {
                             self.first_stroke_peak_tilt = tilt;
@@ -395,9 +409,14 @@ impl PitchAxisCalibrator {
         y_s = scale(y_s, 1.0 / norm(y_s));
 
         // 极性定号：向前低头时角速度沿 +Y_head（左耳），同时加速度水平投影指向 -X_head，
-        // 故 cross(a_perp, z_s) 亦指向 +Y_head。
+        // 故 cross(∫ a_perp dt, z_s) 亦指向 +Y_head；两者必须一致，否则拒收防 180° 翻转（REV-P1-2）。
         let gyro_sign = dot(self.first_stroke_vec, y_s);
-        let y_from_accel = cross(self.first_stroke_peak_a, self.z_s);
+        let a_ref = if norm(self.sum_a_perp_dt) > 1e-4 {
+            self.sum_a_perp_dt
+        } else {
+            self.first_stroke_peak_a
+        };
+        let y_from_accel = cross(a_ref, self.z_s);
         let accel_sign = dot(y_from_accel, y_s);
 
         if gyro_sign < 0.0 {
@@ -406,6 +425,11 @@ impl PitchAxisCalibrator {
             y_s = scale(y_s, -1.0);
         }
         let accel_sign_agreed = dot(y_from_accel, y_s) > 0.0;
+        if !accel_sign_agreed {
+            return Err(
+                "点头极性核验失败（首拍陀螺方向与重力倾角相反，可能先仰头而非先低头），请先向前低头约 30° 再抬回正前方重试".into()
+            );
+        }
 
         let q_mount = mount_quat_from_up_and_pitch_axis(self.z_s, y_s)
             .ok_or_else(|| "构造三维安装旋转四元数失败".to_string())?;
@@ -798,5 +822,64 @@ mod tests {
                 res.mount_ypr_deg
             );
         }
+    }
+
+    #[test]
+    fn pitch_axis_calibrator_recovers_after_small_reverse_twitch_and_rejects_inverted_nod() {
+        let q_true = Quat::from_ypr_deg(90.0, 10.0, -12.0);
+        let z_sensor = q_true.rotate_inv([0.0, 0.0, 1.0]);
+        let bias = [0.2, -0.3, 0.5];
+
+        // 1) 首拍先有 4° 反向小抽动，再做真正的 30° 向前低头 ⇒ 不得锁死，仍精确还原外参
+        let mut pcal = PitchAxisCalibrator::new(z_sensor, bias).unwrap();
+        let mut prof = CalibrationProfile {
+            gyro_bias_dps: bias,
+            ..Default::default()
+        };
+        let mut t = 0.0;
+        let dt = 0.001;
+        // 0.16 s × -25 dps = -4° 小仰头抽动（< 8°）
+        for i in 0..160 {
+            t = i as f64 * dt;
+            let ang = -25.0 * t;
+            let qh = Quat::from_ypr_deg(0.0, ang, 0.0);
+            let a_s = q_true.rotate_inv(qh.rotate_inv([0.0, 0.0, 1.0]));
+            let g_s = q_true.rotate_inv([0.0, -25.0, 0.0]);
+            pcal.feed(t, a_s, [g_s[0] + bias[0], g_s[1] + bias[1], g_s[2] + bias[2]]);
+        }
+        // 随后 0.8 s × +40 dps = +32° 真正向前低头
+        for i in 0..800 {
+            t += dt;
+            let ang = -4.0 + 40.0 * (i as f64 * dt);
+            let qh = Quat::from_ypr_deg(0.0, ang, 0.0);
+            let a_s = q_true.rotate_inv(qh.rotate_inv([0.0, 0.0, 1.0]));
+            let g_s = q_true.rotate_inv([0.0, 40.0, 0.0]);
+            pcal.feed(t, a_s, [g_s[0] + bias[0], g_s[1] + bias[1], g_s[2] + bias[2]]);
+        }
+        let res = pcal.finish(&mut prof).expect("初始小抽动后真实低头应标定成功");
+        assert!(res.accel_sign_agreed);
+        assert!(
+            prof.mount_quat().angle_to(q_true) < 1.0,
+            "带抽动还原误差过大：{:.3}°",
+            prof.mount_quat().angle_to(q_true)
+        );
+
+        // 2) 若陀螺与重力极性矛盾（如陀螺轴反号/异常晃动导致 !accel_sign_agreed）⇒ 必须拒收，绝不静默写出 180° 翻转外参
+        let mut pcal_bad = PitchAxisCalibrator::new(z_sensor, bias).unwrap();
+        let saved = prof.clone();
+        for i in 0..800 {
+            let ti = i as f64 * dt;
+            let ang = 35.0 * (ti / 0.8);
+            let qh = Quat::from_ypr_deg(0.0, ang, 0.0);
+            let a_s = q_true.rotate_inv(qh.rotate_inv([0.0, 0.0, 1.0]));
+            // 故意注入反号陀螺，使首拍陀螺方向与重力倾角方向矛盾
+            let g_s_bad = q_true.rotate_inv([0.0, -35.0 / 0.8, 0.0]);
+            pcal_bad.feed(ti, a_s, [g_s_bad[0] + bias[0], g_s_bad[1] + bias[1], g_s_bad[2] + bias[2]]);
+        }
+        assert!(
+            pcal_bad.finish(&mut prof).is_err(),
+            "陀螺与重力极性矛盾时应被拒收而非静默 180° 翻转"
+        );
+        assert_eq!(prof, saved, "拒收时不得改写已有标定档案");
     }
 }
