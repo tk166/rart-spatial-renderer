@@ -136,38 +136,65 @@ impl BinauralEngine {
         }
 
         let volume = bundle.topology.volume_m3;
-        let late_field = LateField::new(volume, surface, &areas, &absorber, 343.0);
+        let air = rart_core::phys::air::AirParams {
+            temperature_c: bundle.manifest.recipe.air_temperature_c.unwrap_or(20.0),
+            relative_humidity_pct: bundle.manifest.recipe.air_humidity_pct.unwrap_or(50.0),
+            pressure_kpa: 101.325,
+            band_eval: match bundle.manifest.recipe.air_band_eval.as_deref() {
+                Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
+                _ => rart_core::phys::air::BandFreqEval::Center,
+            },
+        };
+        let c = (331.3 + 0.606 * air.temperature_c).max(200.0);
+        let m_air: [f64; N_BANDS] = std::array::from_fn(|b| {
+            air.m_per_m_at_band(rart_core::room::absorption::OCTAVE_CENTERS_HZ[b])
+        });
+        let late_field = LateField::with_air(volume, surface, &areas, &absorber, air);
 
-        // ── ③ 直达（声压参考口径 p_1m = 1：1 m 自由场平直 0 dB，消除 Q=1 的 ω +6 dB/oct 倾斜与 +40 dB 过载）
+        // ── ③ 直达（声压参考口径 p_1m = 1 + 空气吸收幅度衰减 exp(-0.5·m_b·r)）
         let r = dist(src.pos, dst);
-        let direct_delay_s = r / 343.0;
+        let direct_delay_s = r / c;
         // ⭐ 指向性按「声源 → 听点」发射方向取；HRTF 到达方向按「听点 → 声源」取
         let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
         let direct = Tap::pressure_dir(0.0, r,
-            std::array::from_fn(|b| gain * g_direct[b]), unit(sub(src.pos, dst)), "direct");
+            std::array::from_fn(|b| gain * g_direct[b] * (-0.5 * m_air[b] * r).exp()),
+            unit(sub(src.pos, dst)), "direct");
 
-        // ── ④ 一阶反射（镜像源法 + 遮挡），**只在建引擎时算一次**
+        // ── ④ 一阶反射（镜像源法 + 遮挡 + 空气吸收），**只在建引擎时算一次**
         let groups = early::plane_groups(&mesh, 0.5, 1e-3);
-        let taps = early::first_order(&mesh, &groups, src.pos, dst, &EarlyOpts::default());
+        let taps = early::first_order(&mesh, &groups, src.pos, dst, &EarlyOpts { c, ..EarlyOpts::default() });
         let mut early_out = Vec::new();
         for t in &taps {
             let refl = absorber.reflect(t);
             // ⭐ 指向性按「声源 → 反射点」取，不是按到达方向
             let g_emit = dir.gain(unit(sub(t.point, src.pos)), aim);
+            let path_len = (t.d1 + t.d2).max(1e-6);
             let mut amp = refl.specular;
-            for b in 0..6 { amp[b] *= gain * g_emit[b] }
+            for b in 0..6 {
+                amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
+            }
             early_out.push(tap_from_early(t, amp, dst, direct_delay_s));
         }
 
         // ── ⑤ 晚期：T60 用**统一口径**并按频率对齐到标准 6 带槽位（`S0-C / S1-B / PLAN22_6 R-5`）
         // 电平采用与直达/早期同源的声压参考口径 `|H_late|² = 16π/A_b`（含声源 `gain²`），
-        // 临界距离 `r_c = √(A_b/16π)` 处严格保持直达与扩散能量 1:1 平衡。
+        // 并用 `conserve_first_order` 扣除已由一阶镜面渲染出去的能量，避免重复计入。
         let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
         let mut tail = LateTail::build_pressure(&late_field, t_pole);
         let gain_sq = gain * gain;
         for lsq in &mut tail.level_sq {
             *lsq *= gain_sq;
         }
+        let mut early_spec_sq = [0.0f64; N_BANDS];
+        for t in &early_out {
+            for b in 0..N_BANDS {
+                early_spec_sq[b] += t.gain[b] * t.gain[b];
+            }
+        }
+        let (conserved_level_sq, _) = rart_core::render::late::conserve_first_order(
+            tail.level_sq, early_spec_sq,
+        );
+        tail.level_sq = conserved_level_sq;
         // ── ⑤b **模态路**（低频谐振器组）
         //
         // `[为什么必须接]` 不接的话，我们的渲染只是"直达 + 一阶反射 + 噪声尾"，

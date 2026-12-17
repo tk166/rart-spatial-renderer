@@ -118,6 +118,7 @@ fn cmd_render(args: &[String]) -> i32 {
     };
     let src_idx: usize = arg(args, "--src").and_then(|v| v.parse().ok()).unwrap_or(0);
     let yaw: f64 = arg(args, "--yaw-deg").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let tail_s: f64 = arg(args, "--tail-s").and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).max(0.0);
 
     let b = match rart_core::bundle::Bundle::read(bundle_dir) {
         Ok(b) => b,
@@ -159,7 +160,11 @@ fn cmd_render(args: &[String]) -> i32 {
     };
     let stat = StaticPose::yaw_deg(yaw);
 
-    let mono = audio.mono();
+    let mut mono = audio.mono();
+    let tail_samples = (tail_s * fs).round() as usize;
+    if tail_samples > 0 {
+        mono.resize(mono.len() + tail_samples, 0.0);
+    }
     let mut l = Vec::with_capacity(mono.len());
     let mut r = Vec::with_capacity(mono.len());
     let mut x_buf = vec![0.0f32; block];

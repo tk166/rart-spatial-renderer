@@ -376,34 +376,45 @@ fn clamp_sample(v: f32, clipped: &mut u64) -> f32 {
     }
 }
 
-/// 离线启动前单声道重采样（Catmull-Rom 4 点三次插值，用于将输入 WAV 匹配到音频设备采样率）。
+/// 离线启动前单声道重采样（Hann 窗控抗混叠 sinc，用于将输入 WAV 匹配到音频设备采样率）。
+///
+/// 降采样（如 96 kHz → 48 kHz）时自动将低通截止设为 `fc = dst_fs / src_fs`，
+/// 避免高频折叠混叠；每点核归一化保证直流与通带幅度精确为 1。
 pub fn resample_mono(input: &[f32], src_fs: f64, dst_fs: f64) -> Vec<f32> {
     if input.is_empty() || src_fs <= 0.0 || dst_fs <= 0.0 || (src_fs - dst_fs).abs() < 0.5 {
         return input.to_vec();
     }
     let ratio = src_fs / dst_fs;
     let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
-    let last = (input.len() - 1) as isize;
-    let at = |idx: isize| -> f32 { input[idx.clamp(0, last) as usize] };
+    let fc = (dst_fs / src_fs).min(1.0);
+    let half = (12.0 / fc).ceil();
+    let n_in = input.len() as isize;
+    let pi = std::f64::consts::PI;
 
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let i1 = pos.floor() as isize;
-        let t = (pos - i1 as f64) as f32;
-        let y0 = at(i1 - 1);
-        let y1 = at(i1);
-        let y2 = at(i1 + 1);
-        let y3 = at(i1 + 2);
-        // Catmull-Rom spline
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let sample = 0.5
-            * ((2.0 * y1)
-                + (-y0 + y2) * t
-                + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-                + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
-        out.push(sample);
+        let x_src = i as f64 * ratio;
+        let lo = (x_src - half).ceil() as isize;
+        let hi = (x_src + half).floor() as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for m in lo..=hi {
+            if m < 0 || m >= n_in {
+                continue;
+            }
+            let u = x_src - m as f64;
+            let arg = fc * u;
+            let sinc = if arg.abs() < 1e-12 {
+                1.0
+            } else {
+                (pi * arg).sin() / (pi * arg)
+            };
+            let win = 0.5 * (1.0 + (pi * u / half).cos());
+            let w = sinc * win;
+            acc += input[m as usize] as f64 * w;
+            wsum += w;
+        }
+        out.push(if wsum.abs() > 1e-12 { (acc / wsum) as f32 } else { 0.0 });
     }
     out
 }
