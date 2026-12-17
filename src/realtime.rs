@@ -132,8 +132,9 @@ impl PoseClockSync {
             // > 2 s 跳变（例如外部 IMU 重启/重新校时）：立即重锚定
             self.base_offset_us = last_t as i128 - audio_now_us as i128;
             self.pll_corr_us = 0.0;
-        } else if count <= 32 && err_us.abs() < 500_000.0 {
+        } else if count <= 128 && err_us.abs() < 500_000.0 {
             // 慢速一阶锁相：每批限幅 ±50 µs，抑制到达抖动同时平滑消除晶振漂移
+            // 放宽至 count <= 128 以兼容 1615 Hz 原始流与 1024 样本（21.3 ms）大回调块
             self.pll_corr_us += (err_us * 0.005).clamp(-50.0, 50.0);
         }
     }
@@ -450,8 +451,11 @@ pub enum PoseDriver {
     OrbitDps(f64),
     /// 回放 JSONL 位姿轨迹（按壁钟时间推进）。
     Replay(crate::pose::ReplayPose),
-    /// 从标准输入实时读取 JSONL 行（可对接外部 USB/IMU 桥接进程）。
+    /// 从标准输入实时读取 JSONL 行（兼容旧版，可对接外部 USB/IMU/AirPods 桥接进程）。
     StdinJsonl,
+    /// 开放可拓展头追配置驱动（RP2040 串口 / `.bin` 回放 / 开放 JSONL / 未来 AirPods Pro 等，
+    /// 统一走 `TrackerProcessor` 标定、三轴零偏跟踪、重锚与降级保护）。
+    Tracker(crate::tracker::TrackerConfig),
 }
 
 #[cfg(feature = "realtime")]
@@ -547,6 +551,7 @@ pub mod cpal_out {
         pub peak_dbfs: f64,
         pub clipped_samples: u64,
         pub elapsed_s: f64,
+        pub tracker_snapshot: Option<crate::tracker::TrackerSnapshot>,
     }
 
     /// 启动实时音频流并阻塞至播放完毕或达到 `max_duration_s`（若提供）。
@@ -654,61 +659,163 @@ pub mod cpal_out {
             }
         };
 
-        let is_stdin = matches!(driver, PoseDriver::StdinJsonl);
+        let is_stdin = matches!(
+            driver,
+            PoseDriver::StdinJsonl
+                | PoseDriver::Tracker(crate::tracker::TrackerConfig {
+                    backend: crate::tracker::BackendConfig::JsonlStdin,
+                    ..
+                })
+        );
+        // 若为流式 Tracker 后端，在启动音频流前先行打开设备/文件，确保串口/文件错误立即暴露
+        let preopened_tracker = match &driver {
+            PoseDriver::Tracker(tcfg) => match &tcfg.backend {
+                crate::tracker::BackendConfig::Rp2040Serial { .. }
+                | crate::tracker::BackendConfig::Rp2040Bin { .. }
+                | crate::tracker::BackendConfig::JsonlStdin => {
+                    let backend = crate::imu_serial::open_backend(&tcfg.backend)?;
+                    let (proc, handle) = crate::tracker::TrackerProcessor::new(tcfg.clone());
+                    Some((backend, proc, handle))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let save_cal_path = match &driver {
+            PoseDriver::Tracker(tcfg) => tcfg.save_calibration_on_exit.clone(),
+            _ => None,
+        };
+        let tracker_handle = preopened_tracker.as_ref().map(|(_, _, h)| h.clone());
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_prod = Arc::clone(&stop);
         let start = Instant::now();
 
         // 启动独立位姿生产者线程（与音频回调之间完全无锁）
-        let prod_handle = std::thread::spawn(move || match driver {
-            PoseDriver::Static(q) => {
-                let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
-                pose_tx.dropped_count()
-            }
-            PoseDriver::OrbitDps(dps) => {
+        let prod_handle = std::thread::spawn(move || {
+            if let Some((mut backend, mut proc, _handle)) = preopened_tracker {
+                let mut events = Vec::with_capacity(64);
+                let mut last_event_at = Instant::now();
                 while !stop_prod.load(Ordering::Acquire) {
-                    let t_us = start.elapsed().as_micros() as u64;
-                    let yaw_deg = dps * (t_us as f64 * 1e-6);
-                    // 绕世界 +Z 轴水平旋转（对齐 rart_core::hrtf / pose::math 的 X前/Y左/Z上 坐标系）
-                    let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
-                    let _ = pose_tx.try_push(PoseStamp { t_us, q });
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                pose_tx.dropped_count()
-            }
-            PoseDriver::Replay(rp) => {
-                while !stop_prod.load(Ordering::Acquire) {
-                    let t_us = start.elapsed().as_micros() as u64;
-                    let f = rp.at(t_us);
-                    let _ = pose_tx.try_push(PoseStamp { t_us, q: f.q });
-                    if rp.finished(t_us) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                pose_tx.dropped_count()
-            }
-            PoseDriver::StdinJsonl => {
-                let stdin = std::io::stdin();
-                for line in stdin.lock().lines() {
-                    if stop_prod.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(l) = line else { break };
-                    let l = l.trim();
-                    if l.is_empty() || l.starts_with('#') {
-                        continue;
-                    }
-                    if let Ok(mut stamp) = parse_pose_jsonl_line(l) {
-                        if stamp.t_us == 0 {
-                            stamp.t_us = start.elapsed().as_micros() as u64;
+                    events.clear();
+                    match backend.poll(Duration::from_millis(50), &mut events) {
+                        Ok(false) => break,
+                        Ok(true) => {
+                            if events.is_empty() {
+                                let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
+                                let _ = proc.tick_silence(silence_ms);
+                            } else {
+                                last_event_at = Instant::now();
+                                for ev in events.drain(..) {
+                                    if let Some(stamp) = proc.process_event(ev) {
+                                        let _ = pose_tx.try_push(stamp);
+                                    }
+                                }
+                            }
                         }
-                        let _ = pose_tx.try_push(stamp);
+                        Err(_) => {
+                            let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
+                            let _ = proc.tick_silence(silence_ms);
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
-                pose_tx.dropped_count()
+                proc.publish_snapshot();
+                return pose_tx.dropped_count();
+            }
+
+            match driver {
+                PoseDriver::Static(q) => {
+                    let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
+                    pose_tx.dropped_count()
+                }
+                PoseDriver::OrbitDps(dps) => {
+                    while !stop_prod.load(Ordering::Acquire) {
+                        let t_us = start.elapsed().as_micros() as u64;
+                        let yaw_deg = dps * (t_us as f64 * 1e-6);
+                        // 绕世界 +Z 轴水平旋转（对齐 rart_core::hrtf / pose::math 的 X前/Y左/Z上 坐标系）
+                        let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
+                        let _ = pose_tx.try_push(PoseStamp { t_us, q });
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    pose_tx.dropped_count()
+                }
+                PoseDriver::Replay(rp) => {
+                    while !stop_prod.load(Ordering::Acquire) {
+                        let t_us = start.elapsed().as_micros() as u64;
+                        let f = rp.at(t_us);
+                        let _ = pose_tx.try_push(PoseStamp { t_us, q: f.q });
+                        if rp.finished(t_us) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    pose_tx.dropped_count()
+                }
+                PoseDriver::StdinJsonl => {
+                    let stdin = std::io::stdin();
+                    for line in stdin.lock().lines() {
+                        if stop_prod.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(l) = line else { break };
+                        let l = l.trim();
+                        if l.is_empty() || l.starts_with('#') {
+                            continue;
+                        }
+                        if let Ok(mut stamp) = parse_pose_jsonl_line(l) {
+                            if stamp.t_us == 0 {
+                                stamp.t_us = start.elapsed().as_micros() as u64;
+                            }
+                            let _ = pose_tx.try_push(stamp);
+                        }
+                    }
+                    pose_tx.dropped_count()
+                }
+                PoseDriver::Tracker(tcfg) => match tcfg.backend {
+                    crate::tracker::BackendConfig::Static {
+                        yaw_deg,
+                        pitch_deg,
+                        roll_deg,
+                    } => {
+                        let q = tcfg
+                            .calibration
+                            .apply_fused_pose(Quat::from_ypr_deg(yaw_deg, pitch_deg, roll_deg));
+                        let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
+                        pose_tx.dropped_count()
+                    }
+                    crate::tracker::BackendConfig::Orbit { dps } => {
+                        while !stop_prod.load(Ordering::Acquire) {
+                            let t_us = start.elapsed().as_micros() as u64;
+                            let q = tcfg.calibration.apply_fused_pose(Quat::from_ypr_deg(
+                                dps * (t_us as f64 * 1e-6),
+                                0.0,
+                                0.0,
+                            ));
+                            let _ = pose_tx.try_push(PoseStamp { t_us, q });
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        pose_tx.dropped_count()
+                    }
+                    crate::tracker::BackendConfig::ReplayJsonl { path } => {
+                        if let Ok(rp) = crate::pose::ReplayPose::from_jsonl(path) {
+                            while !stop_prod.load(Ordering::Acquire) {
+                                let t_us = start.elapsed().as_micros() as u64;
+                                let q = tcfg.calibration.apply_fused_pose(rp.at(t_us).q);
+                                let _ = pose_tx.try_push(PoseStamp { t_us, q });
+                                if rp.finished(t_us) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        pose_tx.dropped_count()
+                    }
+                    _ => pose_tx.dropped_count(),
+                },
             }
         });
+        let _ = &tracker_handle;
 
         stream.play().map_err(|e| format!("启动音频流失败: {e}"))?;
 
@@ -737,6 +844,13 @@ pub mod cpal_out {
             prod_handle.join().unwrap_or(0)
         };
 
+        let tracker_snapshot = tracker_handle.as_ref().map(|h| h.snapshot());
+        if let (Some(path), Some(snap)) = (&save_cal_path, &tracker_snapshot) {
+            if let Err(e) = snap.calibration.to_json_file(path) {
+                eprintln!("⚠️ 保存标定档案到 {path} 失败: {e}");
+            }
+        }
+
         Ok(PlaySummary {
             device_name,
             device_fs,
@@ -750,6 +864,7 @@ pub mod cpal_out {
             peak_dbfs: stats.peak_dbfs(),
             clipped_samples: stats.clipped_samples.load(Ordering::Relaxed),
             elapsed_s: start.elapsed().as_secs_f64(),
+            tracker_snapshot,
         })
     }
 }

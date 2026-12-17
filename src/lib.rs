@@ -14,16 +14,31 @@
 //! | 3D 场景渲染（贴图 / 漫游）| ❌ 未做（`PLAN21 §4.4`，M4）|
 //! | 多声源同时渲染 | ❌ 骨架只渲染单声源（`engine` 已按 `src_idx` 参数化）|
 
+pub mod calibration;
 pub mod engine;
+pub mod imu_serial;
 pub mod pose;
 pub mod realtime;
 pub mod scene;
+pub mod tracker;
 pub mod wav;
 
+pub use calibration::{
+    mount_quat_from_gravity, CalibrationProfile, CalibrationStatus, LiveBiasTracker,
+    StationaryCalibrator,
+};
 pub use engine::{align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine};
+pub use imu_serial::{
+    autodetect_rp2040_port, list_serial_candidates, open_backend, JsonlStdinBackend,
+    Rp2040BinBackend, Rp2040SerialBackend,
+};
 pub use pose::{PoseFrame, PoseSource, ReplayPose, StaticPose};
 pub use realtime::{
     parse_pose_jsonl_line, resample_mono, PoseDriver, RealtimeCallback, RealtimeConfig,
     RealtimeStats,
 };
 pub use scene::{Scene, Source};
+pub use tracker::{
+    parse_tracker_jsonl_line, BackendConfig, BackendTelemetry, HeadTrackerBackend, TrackerCommand,
+    TrackerConfig, TrackerEvent, TrackerHandle, TrackerProcessor, TrackerSnapshot,
+};

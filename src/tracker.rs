@@ -1,0 +1,917 @@
+//! 开放可拓展头追接入与状态编排层（`PLAN24 §12`）。
+//!
+//! # 设计目标
+//! 1. **输入后端可插拔（[`HeadTrackerBackend`]）**：统一承载 RP2040 原始 6 轴串口流、
+//!    实板 `.bin` 离线回放、外部桥接 JSONL（如 `mousepods` / AirPods Pro CoreMotion / OSC）、
+//!    轨迹回放与合成匀速旋转，未来接入新耳机陀螺仪只需新增一个后端实现。
+//! 2. **两类物理输入同构收敛（[`TrackerEvent`]）**：
+//!    - `RawImu`（原始 6 轴加速度+角速度）→ `CalibrationProfile`（安装外参 + 三轴零偏）→
+//!      `Fusion` → `YawAnchor` → `ModeSelector` → `PoseStamp`；
+//!    - `FusedPose`（已融合四元数，如 AirPods Pro）→ `CalibrationProfile`（安装外参 + 偏航归零）→
+//!      `ModeSelector` → `PoseStamp`。
+//! 3. **面向未来 GUI UX 的无锁/非阻塞控制面（[`TrackerHandle`] / [`TrackerCommand`] / [`TrackerSnapshot`]）**：
+//!    GUI / CLI 线程通过 `TrackerHandle` 下发重锚、静止零偏校准、水平佩戴校准、冻结与档案保存命令并轮询状态快照；
+//!    **音频回调线程绝不接触任何锁**，仅从 `rart_core::runtime::PoseConsumer` 无锁 SPSC 消费 `PoseStamp`。
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rart_core::pose::anchor::{quality, AnchorConfig, YawAnchor};
+use rart_core::pose::fusion::{Fusion, FusionConfig};
+use rart_core::pose::math::{Quat, Vec3};
+#[cfg(test)]
+use rart_core::pose::mode::{DegradeReason, TrackMode};
+use rart_core::pose::mode::{ModeOut, ModeSelector, ModeSelectorConfig};
+use rart_core::pose::translate::{LeakyPosition, TranslateConfig};
+use rart_core::pose::RxStats;
+use rart_core::runtime::PoseStamp;
+use serde::{Deserialize, Serialize};
+
+use crate::calibration::{CalibrationProfile, CalibrationStatus, LiveBiasTracker, StationaryCalibrator};
+
+/// 可序列化的头追配置文件（JSON，供 `--tracker-config <file.json>` 与未来 GUI 配置持久化）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackerConfig {
+    pub backend: BackendConfig,
+    /// 推送至无锁 SPSC 音频位姿通道的目标频率（Hz，默认 400 Hz；内部仍以 1615 Hz 满速积分）。
+    pub output_hz: f64,
+    /// 系统级安装外参与三轴零偏标定档案。
+    pub calibration: CalibrationProfile,
+    /// 是否在静止窗口内持续慢速跟踪三轴陀螺温漂（默认 true）。
+    pub live_3axis_bias_tracking: bool,
+    /// 是否启用 AOSP+VQF 自动静止回中（默认 true）。
+    pub auto_recenter: bool,
+    /// 断流判定超时（ms，默认 50 ms，对齐 `PLAN24 §5.8`）。
+    pub freshness_timeout_ms: f64,
+    /// 是否启用 6DoF 漏积分平移（默认 false，且启用时严格执行 `PLAN19 R12` 启动 40 s 静默门控）。
+    pub enable_translation: bool,
+    /// 启动后禁止平移的静默期（秒，默认 40.0 s，对应 `PLAN19 R12`）。
+    pub translation_warmup_s: f64,
+    /// 倾斜修正时间常数（秒，默认 0.5 s）。
+    pub accel_tilt_tau_s: f64,
+    /// 可选：启动时自动执行静止零偏校准的持续时长（秒，如 `2.5`）。
+    #[serde(default)]
+    pub startup_bias_cal_s: Option<f64>,
+    /// 可选：启动静止校准时是否一并用重力估计安装倾角（默认 false）。
+    #[serde(default)]
+    pub startup_calibrate_mount_tilt: bool,
+    /// 可选：退出播放时将最新标定档案（含三轴零偏与偏航归零）持久化到指定 JSON 路径。
+    #[serde(default)]
+    pub save_calibration_on_exit: Option<String>,
+    /// 房间世界坐标系下“正对前方/正对声源”的参考偏航角（度，默认 `0.0`；`--face-source` 自动设为听者→声源方位角）。
+    #[serde(default)]
+    pub reference_yaw_deg: f64,
+    /// 启动时自动将初始/标定结束时的 IMU 姿态对齐到 `reference_yaw_deg`（模拟开机校准朝向声源）。
+    #[serde(default)]
+    pub recenter_on_start: bool,
+}
+
+impl Default for TrackerConfig {
+    fn default() -> Self {
+        Self {
+            backend: BackendConfig::Static {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+            },
+            output_hz: 400.0,
+            calibration: CalibrationProfile::default(),
+            live_3axis_bias_tracking: true,
+            auto_recenter: true,
+            freshness_timeout_ms: 50.0,
+            enable_translation: false,
+            translation_warmup_s: 40.0,
+            accel_tilt_tau_s: 0.5,
+            startup_bias_cal_s: None,
+            startup_calibrate_mount_tilt: false,
+            save_calibration_on_exit: None,
+            reference_yaw_deg: 0.0,
+            recenter_on_start: false,
+        }
+    }
+}
+
+impl TrackerConfig {
+    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        let txt = std::fs::read_to_string(p)
+            .map_err(|e| format!("读取头追配置 {} 失败: {e}", p.display()))?;
+        serde_json::from_str(&txt)
+            .map_err(|e| format!("解析头追配置 {} 失败: {e}", p.display()))
+    }
+
+    pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let p = path.as_ref();
+        let txt = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("序列化头追配置失败: {e}"))?;
+        std::fs::write(p, txt).map_err(|e| format!("写入头追配置 {} 失败: {e}", p.display()))
+    }
+}
+
+/// 可拓展头追后端配置枚举（按 `kind` 分派；未来接入 AirPods Pro / OSC 只需新增变体）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackendConfig {
+    /// RP2040 接收板 USB CDC 二进制流（`"auto"` 自动发现或指定 `/dev/cu.usbmodem*`）。
+    Rp2040Serial {
+        #[serde(default = "default_auto_port")]
+        port: String,
+    },
+    /// RP2040 实板抓包 `.bin` 离线回放（零硬件 CI 与算法复现）。
+    Rp2040Bin {
+        path: String,
+        #[serde(default = "default_true")]
+        realtime_pacing: bool,
+    },
+    /// 开放 JSONL 标准输入管道（可无缝对接 `mousepods` / AirPods Pro CoreMotion 桥接脚本 / OSC 桥）。
+    ///
+    /// 支持三类行格式：
+    /// - 已融合四元数：`{"t_us":123,"q":[w,x,y,z]}`（可选 `"p":[x,y,z]`, `"quality":0`）
+    /// - 原始 6 轴 IMU：`{"t_us":123,"accel_g":[ax,ay,az],"gyro_dps":[gx,gy,gz]}`（可选 `"temp_c":25.0`）
+    /// - 控制命令：`{"cmd":"recenter"|"calibrate_bias"|"calibrate_mount"|"freeze"|"unfreeze"}`
+    JsonlStdin,
+    /// JSONL 离线位姿轨迹文件回放。
+    ReplayJsonl { path: String },
+    /// 合成匀速水平旋转（deg/s，开发听感验证用）。
+    Orbit { dps: f64 },
+    /// 静态固定姿态。
+    Static {
+        #[serde(default)]
+        yaw_deg: f64,
+        #[serde(default)]
+        pitch_deg: f64,
+        #[serde(default)]
+        roll_deg: f64,
+    },
+}
+
+fn default_auto_port() -> String {
+    "auto".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+/// 后端遥测快照（统一表达 RP2040 接收板统计与未来 AirPods/BLE 连接态）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendTelemetry {
+    pub backend_name: String,
+    pub connected: bool,
+    pub sample_rate_hz: f64,
+    pub samples: u64,
+    pub seq_gaps: u64,
+    pub bad_crc: u64,
+    pub button_presses: u64,
+    pub imu_fault: bool,
+    pub rx_rate_hz: Option<u16>,
+    pub rx_crc_bad: Option<u32>,
+    pub rx_ring_ovf: Option<u32>,
+    pub rx_boot_count: Option<u16>,
+}
+
+impl BackendTelemetry {
+    pub fn apply_rx_stats(&mut self, rx: RxStats) {
+        self.rx_rate_hz = Some(rx.rx_rate_hz);
+        self.rx_crc_bad = Some(rx.crc_bad);
+        self.rx_ring_ovf = Some(rx.ring_ovf);
+        self.rx_boot_count = Some(rx.boot_count);
+    }
+}
+
+/// 后端向 [`TrackerProcessor`] 投递的统一事件流（彻底隔离硬件传输协议与姿态处理管线）。
+#[derive(Debug, Clone)]
+pub enum TrackerEvent {
+    /// 原始 6 轴 IMU 样本（例如 RP2040 ICM-45686、或未来原始陀螺仪流）。
+    RawImu {
+        head_us: u64,
+        dt_us: u32,
+        accel_g: Vec3,
+        gyro_dps: Vec3,
+        temp_c: Option<f64>,
+        host_ns: u64,
+    },
+    /// 外部已融合位姿（例如 AirPods Pro / CoreMotion `mousepods` / JSONL / OSC）。
+    FusedPose {
+        t_us: u64,
+        q: Quat,
+        p: Vec3,
+        quality: u8,
+        host_ns: u64,
+    },
+    /// 重锚请求（物理按键 `SW1` / 外部管道命令）。
+    RecenterRequested,
+    /// 设备重启/重连（重置融合时间基，保持输出单调平滑）。
+    DeviceReset,
+    /// 链路健康遥测更新。
+    Telemetry(BackendTelemetry),
+    /// 外部控制指令（例如从 JSONL 管道发来的校准/冻结命令）。
+    Command(TrackerCommand),
+}
+
+/// 统一可插拔头追输入后端 trait。
+pub trait HeadTrackerBackend: Send {
+    fn name(&self) -> &str;
+    /// 阻塞至多 `timeout` 拉取下一批事件；返回 `Ok(false)` 表示流已自然结束（如离线文件读完）。
+    fn poll(&mut self, timeout: Duration, out: &mut Vec<TrackerEvent>) -> Result<bool, String>;
+}
+
+/// GUI / CLI 可在运行期动态下发的控制命令（不阻塞音频线程）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum TrackerCommand {
+    /// 将当前朝向平滑归零为正前方（0° yaw）。
+    Recenter,
+    /// 启动静止零偏校准（可选同时用重力校准安装倾角）。
+    StartBiasCalibration {
+        #[serde(default = "default_cal_duration")]
+        duration_s: f64,
+        #[serde(default)]
+        calibrate_mount_tilt: bool,
+    },
+    /// 直接设置安装旋转外参 `[yaw, pitch, roll]`（度）。
+    SetMountYpr { ypr_deg: [f64; 3] },
+    /// 直接设置三轴陀螺零偏（dps）。
+    SetGyroBias { bias_dps: [f64; 3] },
+    /// 显式冻结/解冻跟踪（头锁定模式）。
+    SetExplicitFreeze { frozen: bool },
+    /// 开关自动静止回中。
+    SetAutoRecenter { enabled: bool },
+    /// 将当前标定档案保存到磁盘 JSON。
+    SaveCalibration { path: PathBuf },
+}
+
+fn default_cal_duration() -> f64 {
+    2.5
+}
+
+/// 面向未来 GUI 实时展示的头追状态快照（可序列化 JSON）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerSnapshot {
+    pub mode: String,
+    pub degrade_reason: Option<String>,
+    pub ypr_deg: [f64; 3],
+    pub quality_flags: u8,
+    pub poses_emitted: u64,
+    pub recenter_count: u64,
+    pub degrade_count: u32,
+    pub recover_count: u32,
+    pub calibration: CalibrationProfile,
+    pub calibration_status: CalibrationStatus,
+    pub telemetry: BackendTelemetry,
+    pub last_error: Option<String>,
+}
+
+impl Default for TrackerSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: "STATIC".into(),
+            degrade_reason: Some("no pose yet".into()),
+            ypr_deg: [0.0; 3],
+            quality_flags: 0,
+            poses_emitted: 0,
+            recenter_count: 0,
+            degrade_count: 0,
+            recover_count: 0,
+            calibration: CalibrationProfile::default(),
+            calibration_status: CalibrationStatus::Idle,
+            telemetry: BackendTelemetry::default(),
+            last_error: None,
+        }
+    }
+}
+
+/// 线程安全控制与观测句柄（供 GUI / CLI 主线程与头追线程通信；音频回调线程不接触）。
+#[derive(Clone)]
+pub struct TrackerHandle {
+    cmd_tx: Sender<TrackerCommand>,
+    snapshot: Arc<Mutex<TrackerSnapshot>>,
+}
+
+impl TrackerHandle {
+    pub fn send(&self, cmd: TrackerCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| "头追控制通道已关闭".to_string())
+    }
+
+    pub fn recenter(&self) -> Result<(), String> {
+        self.send(TrackerCommand::Recenter)
+    }
+
+    pub fn start_bias_calibration(
+        &self,
+        duration_s: f64,
+        calibrate_mount_tilt: bool,
+    ) -> Result<(), String> {
+        self.send(TrackerCommand::StartBiasCalibration {
+            duration_s,
+            calibrate_mount_tilt,
+        })
+    }
+
+    pub fn set_mount_ypr(&self, ypr_deg: [f64; 3]) -> Result<(), String> {
+        self.send(TrackerCommand::SetMountYpr { ypr_deg })
+    }
+
+    pub fn set_explicit_freeze(&self, frozen: bool) -> Result<(), String> {
+        self.send(TrackerCommand::SetExplicitFreeze { frozen })
+    }
+
+    pub fn snapshot(&self) -> TrackerSnapshot {
+        self.snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// 统一头追处理器（将 `TrackerEvent` 编排为标定后、降级保护的 `PoseStamp` 输出）。
+pub struct TrackerProcessor {
+    cfg: TrackerConfig,
+    calibration: CalibrationProfile,
+    calibrator: StationaryCalibrator,
+    live_bias: LiveBiasTracker,
+    fusion: Fusion,
+    anchor: YawAnchor,
+    mode: ModeSelector,
+    pos: LeakyPosition,
+    cmd_rx: Receiver<TrackerCommand>,
+    snapshot: Arc<Mutex<TrackerSnapshot>>,
+    start_t_s: Option<f64>,
+    last_emit_us: Option<u64>,
+    min_emit_interval_us: u64,
+    last_fused_raw_q: Option<Quat>,
+    last_temp_c: Option<f64>,
+    last_t_s: f64,
+    poses_emitted: u64,
+    recenter_count: u64,
+    telemetry: BackendTelemetry,
+    last_mode_out: Option<ModeOut>,
+    last_quality: u8,
+    last_error: Option<String>,
+    start_recentered: bool,
+}
+
+impl TrackerProcessor {
+    pub fn new(cfg: TrackerConfig) -> (Self, TrackerHandle) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let mut init_snap = TrackerSnapshot::default();
+        init_snap.calibration = cfg.calibration.clone();
+        let snapshot = Arc::new(Mutex::new(init_snap));
+
+        let fusion = Fusion::new(FusionConfig {
+            accel_tilt_tau_s: cfg.accel_tilt_tau_s,
+            ..Default::default()
+        });
+        let mut anchor = YawAnchor::new(AnchorConfig::default());
+        anchor.auto_enabled = cfg.auto_recenter;
+
+        let mode = ModeSelector::new(ModeSelectorConfig {
+            freshness_timeout_ms: cfg.freshness_timeout_ms,
+            ..Default::default()
+        });
+        let live_bias = LiveBiasTracker {
+            enabled: cfg.live_3axis_bias_tracking,
+            ..Default::default()
+        };
+        let min_emit_interval_us = if cfg.output_hz > 1.0 {
+            (1_000_000.0 / cfg.output_hz).round() as u64
+        } else {
+            0
+        };
+        let calibration = cfg.calibration.clone();
+        let mut calibrator = StationaryCalibrator::new();
+        if let Some(dur) = cfg.startup_bias_cal_s {
+            if dur.is_finite() && dur > 0.0 {
+                calibrator.start(dur, cfg.startup_calibrate_mount_tilt, calibration.mount_ypr_deg[0]);
+            }
+        }
+
+        let proc = Self {
+            cfg,
+            calibration,
+            calibrator,
+            live_bias,
+            fusion,
+            anchor,
+            mode,
+            pos: LeakyPosition::new(TranslateConfig::default()),
+            cmd_rx,
+            snapshot: Arc::clone(&snapshot),
+            start_t_s: None,
+            last_emit_us: None,
+            min_emit_interval_us,
+            last_fused_raw_q: None,
+            last_temp_c: None,
+            last_t_s: 0.0,
+            poses_emitted: 0,
+            recenter_count: 0,
+            telemetry: BackendTelemetry::default(),
+            last_mode_out: None,
+            last_quality: 0,
+            last_error: None,
+            start_recentered: false,
+        };
+        let handle = TrackerHandle { cmd_tx, snapshot };
+        (proc, handle)
+    }
+
+    pub fn calibration(&self) -> &CalibrationProfile {
+        &self.calibration
+    }
+
+    pub fn telemetry(&self) -> &BackendTelemetry {
+        &self.telemetry
+    }
+
+    pub fn last_mode(&self) -> Option<ModeOut> {
+        self.last_mode_out
+    }
+
+    /// 消费挂起的 GUI/CLI 控制命令。
+    pub fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.apply_command(cmd);
+        }
+    }
+
+    pub fn apply_command(&mut self, cmd: TrackerCommand) {
+        match cmd {
+            TrackerCommand::Recenter => self.trigger_recenter(),
+            TrackerCommand::StartBiasCalibration {
+                duration_s,
+                calibrate_mount_tilt,
+            } => {
+                self.calibrator.start(
+                    duration_s,
+                    calibrate_mount_tilt,
+                    self.calibration.mount_ypr_deg[0],
+                );
+            }
+            TrackerCommand::SetMountYpr { ypr_deg } => {
+                self.calibration.mount_ypr_deg = ypr_deg;
+            }
+            TrackerCommand::SetGyroBias { bias_dps } => {
+                self.calibration.gyro_bias_dps = bias_dps;
+            }
+            TrackerCommand::SetExplicitFreeze { frozen } => {
+                self.mode.set_explicit_freeze(frozen);
+            }
+            TrackerCommand::SetAutoRecenter { enabled } => {
+                self.anchor.auto_enabled = enabled;
+            }
+            TrackerCommand::SaveCalibration { path } => {
+                if let Err(e) = self.calibration.to_json_file(&path) {
+                    self.last_error = Some(e);
+                } else {
+                    self.last_error = None;
+                }
+            }
+        }
+        self.publish_snapshot();
+    }
+
+    fn trigger_recenter(&mut self) {
+        self.recenter_count += 1;
+        if let Some(q_dev) = self.last_fused_raw_q {
+            // 外部预融合源（如 AirPods Pro）：直接将当前头朝向归零到 0° yaw
+            let q_head = q_dev.mul(self.calibration.mount_quat().conj()).normalize();
+            let (yaw, _, _) = q_head.to_ypr_deg();
+            self.calibration.yaw_tare_deg = -yaw;
+        } else {
+            let cur_yaw = self.fusion.pose().to_ypr_deg().0;
+            self.anchor
+                .request_recentre(cur_yaw, 0.0, self.last_t_s, self.last_temp_c);
+        }
+    }
+
+    /// 处理一条后端事件；若达到下发节流间隔则返回待写入 SPSC 的 `PoseStamp`。
+    pub fn process_event(&mut self, ev: TrackerEvent) -> Option<PoseStamp> {
+        self.drain_commands();
+        match ev {
+            TrackerEvent::Command(cmd) => {
+                self.apply_command(cmd);
+                None
+            }
+            TrackerEvent::RecenterRequested => {
+                self.trigger_recenter();
+                self.publish_snapshot();
+                None
+            }
+            TrackerEvent::DeviceReset => {
+                self.last_emit_us = None;
+                self.pos.reset();
+                None
+            }
+            TrackerEvent::Telemetry(t) => {
+                self.telemetry = t;
+                self.publish_snapshot();
+                None
+            }
+            TrackerEvent::RawImu {
+                head_us,
+                dt_us,
+                accel_g,
+                gyro_dps,
+                temp_c,
+                host_ns: _,
+            } => {
+                self.last_fused_raw_q = None;
+                let t_s = head_us as f64 * 1e-6;
+                let t0 = *self.start_t_s.get_or_insert(t_s);
+                self.last_t_s = t_s;
+                self.last_temp_c = temp_c;
+                let dt_s = if dt_us > 0 {
+                    (dt_us as f64 * 1e-6).clamp(1e-4, 0.05)
+                } else {
+                    1.0 / 1615.0
+                };
+
+                // 1) 若交互静止校准正在进行，先喂未扣偏原始传感器数据
+                if self.calibrator.is_active() {
+                    if let Some(ok) =
+                        self.calibrator
+                            .feed(t_s, accel_g, gyro_dps, temp_c, &mut self.calibration)
+                    {
+                        if ok {
+                            // 校准完成后清除 anchor 内旧残余 Z 偏置，并将当前姿态归零为“正对参考方向（声源）”
+                            self.anchor.yaw_bias_dps = 0.0;
+                            if self.cfg.recenter_on_start {
+                                self.fusion.q = Quat::IDENTITY;
+                                self.fusion.yaw_offset_deg = 0.0;
+                                self.start_recentered = true;
+                            }
+                        }
+                        self.publish_snapshot();
+                    }
+                    // 若处于开机校准期且要求对齐参考朝向，期间稳稳保持朝向声源，校准结束瞬间无缝切入实时跟踪
+                    if self.calibrator.is_active() && self.cfg.recenter_on_start {
+                        let q_ref = Quat::from_ypr_deg(self.cfg.reference_yaw_deg, 0.0, 0.0);
+                        let mo = self.mode.update(t_s * 1000.0, q_ref, [0.0; 3], 0);
+                        self.last_mode_out = Some(mo);
+                        return self.maybe_emit(head_us, q_ref);
+                    }
+                }
+
+                // 2) 应用空间侧系统标定（三轴零偏 + 安装旋转外参 → 头体系 X前/Y左/Z上）
+                let (a_head, g_head) = self.calibration.apply_raw_imu(accel_g, gyro_dps);
+                let pose_yaw = self.fusion.pose().to_ypr_deg().0;
+
+                // 3) 静止检测 + yaw 重锚
+                let a_out = self.anchor.update(
+                    t_s,
+                    g_head,
+                    a_head,
+                    self.fusion.q,
+                    [0.0; 3],
+                    dt_s,
+                    temp_c,
+                    pose_yaw,
+                );
+                // 运行期静止窗口内慢速跟踪三轴零偏（含 X/Y 轴，抑制稳态倾斜误差）
+                let is_still = (a_out.quality & quality::STILL) != 0;
+                if is_still && !self.calibrator.is_active() {
+                    self.live_bias
+                        .update_if_still(true, gyro_dps, dt_s, &mut self.calibration);
+                }
+
+                if let Some(lock_deg) = a_out.lock_yaw_ref_deg {
+                    self.fusion.set_yaw_to(lock_deg);
+                }
+                // 若启用三轴实时零偏跟踪，仍叠加 anchor 残差以保持 AOSP/VQF 瞬时归零语义
+                let g_for_fusion = [g_head[0], g_head[1], g_head[2] - a_out.yaw_bias_dps];
+                self.fusion.step(g_for_fusion, a_head, Some(head_us));
+                if self.cfg.recenter_on_start && !self.start_recentered {
+                    self.fusion.set_yaw_to(0.0);
+                    self.start_recentered = true;
+                }
+
+                // 4) 可选 6DoF 平移（严格遵守 PLAN19 R12：启动 40 s 内不输出平移）
+                let p_vec = if self.cfg.enable_translation
+                    && (t_s - t0) >= self.cfg.translation_warmup_s
+                {
+                    self.pos.process(a_head, self.fusion.q, dt_s)
+                } else {
+                    [0.0; 3]
+                };
+
+                // 5) 模式选择器（Tracking / Frozen / Static），输出叠加房间世界参考朝向 `reference_yaw_deg`
+                let q_world = self.fusion.pose().yaw_offset(self.cfg.reference_yaw_deg);
+                let mo = self
+                    .mode
+                    .update(t_s * 1000.0, q_world, p_vec, a_out.quality);
+                self.last_mode_out = Some(mo);
+                self.last_quality = a_out.quality;
+
+                self.maybe_emit(head_us, mo.q)
+            }
+            TrackerEvent::FusedPose {
+                t_us,
+                q,
+                p,
+                quality: q_flags,
+                host_ns: _,
+            } => {
+                self.last_fused_raw_q = Some(q);
+                let t_s = t_us as f64 * 1e-6;
+                self.last_t_s = t_s;
+                if self.cfg.recenter_on_start && !self.start_recentered {
+                    let q_head = q.mul(self.calibration.mount_quat().conj()).normalize();
+                    let (yaw, _, _) = q_head.to_ypr_deg();
+                    self.calibration.yaw_tare_deg = -yaw;
+                    self.start_recentered = true;
+                }
+                let q_cal = self
+                    .calibration
+                    .apply_fused_pose(q)
+                    .yaw_offset(self.cfg.reference_yaw_deg);
+                let mo = self.mode.update(t_s * 1000.0, q_cal, p, q_flags);
+                self.last_mode_out = Some(mo);
+                self.last_quality = q_flags;
+
+                self.maybe_emit(t_us, mo.q)
+            }
+        }
+    }
+
+    /// 无新样本到达时的超时检查（`PLAN24 §11.2 P1-2`）；若切入冻结态则返回冻结姿态。
+    pub fn tick(&mut self, now_ms: f64) -> Option<ModeOut> {
+        self.drain_commands();
+        let prev = self.mode.mode();
+        let mo = self.mode.tick(now_ms);
+        self.last_mode_out = Some(mo);
+        if mo.mode != prev {
+            self.publish_snapshot();
+            return Some(mo);
+        }
+        None
+    }
+
+    /// 按“距上一帧到达的静默时长（ms）”执行超时检查，彻底规避设备硬件开机时基与主机 `Instant` 起点不一致的问题。
+    pub fn tick_silence(&mut self, silence_ms: f64) -> Option<ModeOut> {
+        self.tick(self.last_t_s * 1000.0 + silence_ms.max(0.0))
+    }
+
+    fn maybe_emit(&mut self, t_us: u64, q: Quat) -> Option<PoseStamp> {
+        let should_emit = match self.last_emit_us {
+            None => true,
+            Some(prev) => {
+                self.min_emit_interval_us == 0
+                    || t_us.saturating_sub(prev) >= self.min_emit_interval_us
+            }
+        };
+        if !should_emit {
+            return None;
+        }
+        self.last_emit_us = Some(t_us);
+        self.poses_emitted += 1;
+        // 每 ~20 帧（~50 ms @400 Hz）更新一次 GUI 快照，避免频繁加锁
+        if self.poses_emitted % 20 == 0 || self.poses_emitted <= 2 {
+            self.publish_snapshot();
+        }
+        Some(PoseStamp { t_us, q })
+    }
+
+    pub fn publish_snapshot(&self) {
+        if let Ok(mut g) = self.snapshot.lock() {
+            if let Some(mo) = self.last_mode_out {
+                g.mode = mo.mode.as_str().to_string();
+                g.degrade_reason = mo.reason.map(|r| r.as_str().to_string());
+                let (y, p, r) = mo.q.to_ypr_deg();
+                g.ypr_deg = [y, p, r];
+                g.degrade_count = mo.degrade_count;
+                g.recover_count = mo.recover_count;
+            }
+            g.quality_flags = self.last_quality;
+            g.poses_emitted = self.poses_emitted;
+            g.recenter_count = self.recenter_count;
+            g.calibration = self.calibration.clone();
+            g.calibration_status = self.calibrator.status().clone();
+            g.telemetry = self.telemetry.clone();
+            g.last_error = self.last_error.clone();
+        }
+    }
+}
+
+/// 解析一行开放 JSONL 输入（兼容旧版 `{"t_us":..,"q":[..]}`、原始 6 轴 IMU 与控制命令）。
+pub fn parse_tracker_jsonl_line(
+    line: &str,
+    fallback_t_us: u64,
+    host_ns: u64,
+) -> Result<TrackerEvent, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("JSONL 解析失败: {e}"))?;
+
+    // 1) 控制命令行：`{"cmd": "recenter" | ...}`
+    if v.get("cmd").is_some() {
+        let cmd: TrackerCommand = serde_json::from_value(v)
+            .map_err(|e| format!("JSONL 控制命令解析失败: {e}"))?;
+        return Ok(TrackerEvent::Command(cmd));
+    }
+
+    let t_us = v
+        .get("t_us")
+        .and_then(|x| x.as_u64())
+        .filter(|&t| t > 0)
+        .unwrap_or(fallback_t_us);
+
+    // 2) 原始 6 轴 IMU 行：`{"t_us":..,"accel_g":[..],"gyro_dps":[..]}`
+    if let (Some(a), Some(g)) = (
+        v.get("accel_g").and_then(|x| x.as_array()),
+        v.get("gyro_dps").and_then(|x| x.as_array()),
+    ) {
+        if a.len() != 3 || g.len() != 3 {
+            return Err("accel_g 与 gyro_dps 必须各含 3 个数值".into());
+        }
+        let f3 = |arr: &[serde_json::Value]| {
+            [
+                arr[0].as_f64().unwrap_or(0.0),
+                arr[1].as_f64().unwrap_or(0.0),
+                arr[2].as_f64().unwrap_or(0.0),
+            ]
+        };
+        let dt_us = v.get("dt_us").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let temp_c = v.get("temp_c").and_then(|x| x.as_f64());
+        return Ok(TrackerEvent::RawImu {
+            head_us: t_us,
+            dt_us,
+            accel_g: f3(a),
+            gyro_dps: f3(g),
+            temp_c,
+            host_ns,
+        });
+    }
+
+    // 3) 已融合四元数行：`{"t_us":..,"q":[w,x,y,z]}`（兼容 AirPods / mousepods / 原 `--pose-stdin`）
+    let q = v
+        .get("q")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "JSONL 缺少 q / accel_g+gyro_dps / cmd 字段".to_string())?;
+    if q.len() != 4 {
+        return Err("q 必须是 4 个分量 [w,x,y,z]".into());
+    }
+    let q_val = Quat::new(
+        q[0].as_f64().unwrap_or(1.0),
+        q[1].as_f64().unwrap_or(0.0),
+        q[2].as_f64().unwrap_or(0.0),
+        q[3].as_f64().unwrap_or(0.0),
+    )
+    .normalize();
+    let p = v
+        .get("p")
+        .and_then(|x| x.as_array())
+        .filter(|arr| arr.len() == 3)
+        .map(|arr| {
+            [
+                arr[0].as_f64().unwrap_or(0.0),
+                arr[1].as_f64().unwrap_or(0.0),
+                arr[2].as_f64().unwrap_or(0.0),
+            ]
+        })
+        .unwrap_or([0.0; 3]);
+    let quality_flags = v.get("quality").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+    Ok(TrackerEvent::FusedPose {
+        t_us,
+        q: q_val,
+        p,
+        quality: quality_flags,
+        host_ns,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_config_json_roundtrip_for_multiple_backends() {
+        let cfgs = vec![
+            TrackerConfig {
+                backend: BackendConfig::Rp2040Serial { port: "auto".into() },
+                ..Default::default()
+            },
+            TrackerConfig {
+                backend: BackendConfig::JsonlStdin,
+                calibration: CalibrationProfile {
+                    device_id: "airpods-pro-mousepods".into(),
+                    mount_ypr_deg: [0.0, 5.0, 0.0],
+                    yaw_tare_deg: -12.5,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        for c in cfgs {
+            let s = serde_json::to_string_pretty(&c).unwrap();
+            let c2: TrackerConfig = serde_json::from_str(&s).unwrap();
+            assert_eq!(c2.calibration, c.calibration);
+            assert!((c2.output_hz - c.output_hz).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn jsonl_parser_handles_fused_raw_and_commands() {
+        let e1 = parse_tracker_jsonl_line(r#"{"t_us":1000,"q":[1,0,0,0]}"#, 0, 0).unwrap();
+        assert!(matches!(e1, TrackerEvent::FusedPose { t_us: 1000, .. }));
+
+        let e2 = parse_tracker_jsonl_line(
+            r#"{"t_us":2000,"accel_g":[0,0,1],"gyro_dps":[0.1,-0.2,0.3],"temp_c":24.5}"#,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(e2, TrackerEvent::RawImu { head_us: 2000, .. }));
+
+        let e3 = parse_tracker_jsonl_line(r#"{"cmd":"recenter"}"#, 0, 0).unwrap();
+        assert!(matches!(e3, TrackerEvent::Command(TrackerCommand::Recenter)));
+    }
+
+    #[test]
+    fn processor_handles_fused_airpods_recenter_and_stale_tick() {
+        let cfg = TrackerConfig {
+            output_hz: 500.0,
+            freshness_timeout_ms: 50.0,
+            ..Default::default()
+        };
+        let (mut proc, handle) = TrackerProcessor::new(cfg);
+
+        // 模拟 AirPods Pro 报告朝向左 35°
+        let q35 = Quat::from_ypr_deg(35.0, 0.0, 0.0);
+        let _ = proc.process_event(TrackerEvent::FusedPose {
+            t_us: 10_000,
+            q: q35,
+            p: [0.0; 3],
+            quality: 0,
+            host_ns: 10_000_000,
+        });
+        let s2 = proc
+            .process_event(TrackerEvent::FusedPose {
+                t_us: 14_000,
+                q: q35,
+                p: [0.0; 3],
+                quality: 0,
+                host_ns: 14_000_000,
+            })
+            .expect("应下发一帧");
+        assert!((s2.q.to_ypr_deg().0 - 35.0).abs() < 1e-4);
+
+        // GUI 下发 Recenter 命令 ⇒ 下一帧 yaw 归零为 0°
+        handle.recenter().unwrap();
+        let s3 = proc
+            .process_event(TrackerEvent::FusedPose {
+                t_us: 18_000,
+                q: q35,
+                p: [0.0; 3],
+                quality: 0,
+                host_ns: 18_000_000,
+            })
+            .expect("应下发归零帧");
+        assert!(s3.q.to_ypr_deg().0.abs() < 1e-4, "Recenter 后应归零，实得 {:?}", s3.q.to_ypr_deg());
+
+        // 超过 50 ms 无新帧 ⇒ tick 触发 Frozen(Stale)
+        let frozen = proc.tick(100.0).expect("超时应触发降级");
+        assert_eq!(frozen.mode, TrackMode::Frozen);
+        assert_eq!(frozen.reason, Some(DegradeReason::Stale));
+    }
+
+    #[test]
+    fn face_source_startup_calibration_aligns_tilted_imu_to_source_yaw() {
+        let cfg = TrackerConfig {
+            output_hz: 400.0,
+            startup_bias_cal_s: Some(0.5),
+            startup_calibrate_mount_tilt: true,
+            reference_yaw_deg: 180.0,
+            recenter_on_start: true,
+            ..Default::default()
+        };
+        let (mut proc, _handle) = TrackerProcessor::new(cfg);
+
+        // 模拟头戴板倾斜 12° pitch / -8° roll 佩戴，且存在三轴陀螺零偏
+        let true_mount = Quat::from_ypr_deg(0.0, 12.0, -8.0);
+        let a_sensor = true_mount.rotate_inv([0.0, 0.0, 1.0]);
+        let g_bias = [0.6, -0.4, 0.9];
+
+        let mut last = None;
+        for i in 0..700u64 {
+            let head_us = i * 1000; // 1 kHz, 0.7 s (> 0.5 s 校准窗)
+            if let Some(st) = proc.process_event(TrackerEvent::RawImu {
+                head_us,
+                dt_us: 1000,
+                accel_g: a_sensor,
+                gyro_dps: g_bias,
+                temp_c: Some(26.0),
+                host_ns: head_us * 1000,
+            }) {
+                last = Some(st);
+            }
+        }
+        let st = last.expect("应产出校准后的追踪姿态");
+        let (y, p, r) = st.q.to_ypr_deg();
+        let yaw_err = (y.abs() - 180.0).abs();
+        assert!(yaw_err < 0.5, "校准后应正对 180° 声源，实得 yaw={y:.2}°");
+        assert!(p.abs() < 0.5 && r.abs() < 0.5, "倾角应水平归零，实得 pitch={p:.2}°, roll={r:.2}°");
+    }
+}

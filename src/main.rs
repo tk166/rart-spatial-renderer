@@ -12,6 +12,7 @@ fn main() {
         Some("info") => cmd_info(&args),
         Some("render") => cmd_render(&args),
         Some("scene") => cmd_scene(),
+        Some("tracker-config") => cmd_tracker_config(),
         Some("devices") => cmd_devices(),
         Some("play") => cmd_play(&args),
         Some("-h" | "--help" | "help") => {
@@ -32,12 +33,18 @@ fn usage_text() -> &'static str {
      用法:\n\
      \x20 rart-spatial info    <bundle_dir>\n\
      \x20 rart-spatial scene             # 打印示例场景 JSON\n\
+     \x20 rart-spatial tracker-config    # 打印示例开放头追与标定配置 JSON\n\
      \x20 rart-spatial render  --bundle <dir> --hrtf <x.sahrf> [--scene <scene.json>]\n\
      \x20                      --in <in.wav> --out <out.wav> [--pose <poses.jsonl>]\n\
      \x20                      [--yaw-deg <deg>] [--src 0]\n\
      \x20 rart-spatial devices           # 列出系统音频输出设备（需 --features realtime）\n\
      \x20 rart-spatial play    --bundle <dir> --hrtf <x.sahrf> --in <in.wav> [--scene <scene.json>]\n\
-     \x20                      [--pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
+     \x20                      [--imu <auto|/dev/cu.usbmodem*> | --imu-bin <cap.bin> |\n\
+     \x20                       --tracker-config <cfg.json> | --pose <poses.jsonl> |\n\
+     \x20                       --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
+     \x20                      [--calibration <cal.json>] [--mount-ypr <y,p,r>]\n\
+     \x20                      [--calibrate-bias-s <sec>] [--calibrate-mount] [--face-source]\n\
+     \x20                      [--save-calibration <cal.json>]\n\
      \x20                      [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
      \x20                      [--loop] [--device <name>] [--duration-s <sec>]\n\
      \n\
@@ -86,6 +93,25 @@ where
 fn cmd_scene() -> i32 {
     println!("{}", Scene::default().to_json_pretty());
     0
+}
+
+fn cmd_tracker_config() -> i32 {
+    let example = rart_spatial::TrackerConfig {
+        backend: rart_spatial::BackendConfig::Rp2040Serial {
+            port: "auto".into(),
+        },
+        ..Default::default()
+    };
+    match serde_json::to_string_pretty(&example) {
+        Ok(s) => {
+            println!("{s}");
+            0
+        }
+        Err(e) => {
+            eprintln!("❌ 序列化示例配置失败: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_info(args: &[String]) -> i32 {
@@ -308,15 +334,35 @@ fn cmd_devices() -> i32 {
 }
 
 #[cfg(feature = "realtime")]
+fn parse_ypr_csv(s: &str) -> Result<[f64; 3], String> {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!("--mount-ypr 须为 3 个逗号分隔角度 yaw,pitch,roll（实际 `{s}`）"));
+    }
+    let mut out = [0.0f64; 3];
+    for (i, p) in parts.iter().enumerate() {
+        let v: f64 = p
+            .parse()
+            .map_err(|e| format!("--mount-ypr 第 {} 项 `{p}` 非法: {e}", i + 1))?;
+        if !v.is_finite() {
+            return Err(format!("--mount-ypr 第 {} 项必须为有限数", i + 1));
+        }
+        out[i] = v;
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "realtime")]
 fn cmd_play(args: &[String]) -> i32 {
     if let Err(e) = validate_flags(
         args,
         &[
             "--bundle", "--hrtf", "--in", "--scene", "--pose", "--orbit-dps",
             "--yaw-deg", "--src", "--block", "--pose-buffer-ms", "--gain-db",
-            "--device", "--duration-s",
+            "--device", "--duration-s", "--imu", "--imu-bin", "--tracker-config",
+            "--calibration", "--mount-ypr", "--calibrate-bias-s", "--save-calibration",
         ],
-        &["--pose-stdin", "--loop"],
+        &["--pose-stdin", "--loop", "--calibrate-mount", "--face-source"],
     ) {
         eprintln!("❌ {e}");
         return 2;
@@ -326,7 +372,10 @@ fn cmd_play(args: &[String]) -> i32 {
     else {
         eprintln!(
             "用法: rart-spatial play --bundle <dir> --hrtf <x.sahrf> --in <in.wav> [--scene <scene.json>]\n\
-             \x20     [--pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
+             \x20     [--imu <auto|/dev/cu.usbmodem*> | --imu-bin <cap.bin> | --tracker-config <cfg.json> |\n\
+             \x20      --pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
+             \x20     [--calibration <cal.json>] [--mount-ypr <y,p,r>] [--calibrate-bias-s <sec>]\n\
+             \x20     [--calibrate-mount] [--face-source] [--save-calibration <cal.json>]\n\
              \x20     [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
              \x20     [--loop] [--device <name>] [--duration-s <sec>]"
         );
@@ -376,7 +425,93 @@ fn cmd_play(args: &[String]) -> i32 {
         Err(e) => { eprintln!("❌ {e}"); return 2 }
     };
 
-    let driver = if let Some(p) = arg(args, "--pose") {
+    let calibrate_bias_s: Option<f64> = match arg(args, "--calibrate-bias-s") {
+        None => None,
+        Some(s) => match s.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => { eprintln!("❌ --calibrate-bias-s 必须为正有限数（实际 `{s}`）"); return 2 }
+        },
+    };
+    let calibrate_mount = args.iter().any(|a| a == "--calibrate-mount");
+    let face_source = args.iter().any(|a| a == "--face-source");
+    let source_yaw_deg = if let Some(s) = scene.sources.get(src_idx) {
+        (s.pos[1] - scene.listener[1])
+            .atan2(s.pos[0] - scene.listener[0])
+            .to_degrees()
+    } else {
+        yaw
+    };
+    let effective_yaw = if face_source { source_yaw_deg } else { yaw };
+    let has_tracker_opts = arg(args, "--imu").is_some()
+        || arg(args, "--imu-bin").is_some()
+        || arg(args, "--tracker-config").is_some()
+        || arg(args, "--calibration").is_some()
+        || arg(args, "--mount-ypr").is_some()
+        || calibrate_bias_s.is_some()
+        || arg(args, "--save-calibration").is_some();
+
+    let driver = if has_tracker_opts {
+        let mut tcfg = match arg(args, "--tracker-config") {
+            Some(p) => match rart_spatial::TrackerConfig::from_json_file(p) {
+                Ok(c) => c,
+                Err(e) => { eprintln!("❌ {e}"); return 1 }
+            },
+            None => rart_spatial::TrackerConfig::default(),
+        };
+        if let Some(port) = arg(args, "--imu") {
+            tcfg.backend = rart_spatial::BackendConfig::Rp2040Serial {
+                port: port.to_string(),
+            };
+        } else if let Some(path) = arg(args, "--imu-bin") {
+            tcfg.backend = rart_spatial::BackendConfig::Rp2040Bin {
+                path: path.to_string(),
+                realtime_pacing: true,
+            };
+        } else if args.iter().any(|a| a == "--pose-stdin") {
+            tcfg.backend = rart_spatial::BackendConfig::JsonlStdin;
+        } else if let Some(p) = arg(args, "--pose") {
+            tcfg.backend = rart_spatial::BackendConfig::ReplayJsonl {
+                path: p.to_string(),
+            };
+        } else if let Some(dps) = arg(args, "--orbit-dps") {
+            match dps.parse::<f64>() {
+                Ok(v) => tcfg.backend = rart_spatial::BackendConfig::Orbit { dps: v },
+                Err(e) => { eprintln!("❌ --orbit-dps 解析失败: {e}"); return 2 }
+            }
+        } else if arg(args, "--tracker-config").is_none() {
+            tcfg.backend = rart_spatial::BackendConfig::Static {
+                yaw_deg: effective_yaw,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+            };
+        }
+        if let Some(cal_path) = arg(args, "--calibration") {
+            match rart_spatial::CalibrationProfile::from_json_file(cal_path) {
+                Ok(c) => tcfg.calibration = c,
+                Err(e) => { eprintln!("❌ {e}"); return 1 }
+            }
+        }
+        if let Some(ypr_s) = arg(args, "--mount-ypr") {
+            match parse_ypr_csv(ypr_s) {
+                Ok(ypr) => tcfg.calibration.mount_ypr_deg = ypr,
+                Err(e) => { eprintln!("❌ {e}"); return 2 }
+            }
+        }
+        if let Some(sec) = calibrate_bias_s {
+            tcfg.startup_bias_cal_s = Some(sec);
+            tcfg.startup_calibrate_mount_tilt = calibrate_mount;
+        }
+        if face_source {
+            tcfg.reference_yaw_deg = source_yaw_deg;
+            tcfg.recenter_on_start = true;
+        } else if arg(args, "--yaw-deg").is_some() {
+            tcfg.reference_yaw_deg = yaw;
+        }
+        if let Some(save_p) = arg(args, "--save-calibration") {
+            tcfg.save_calibration_on_exit = Some(save_p.to_string());
+        }
+        rart_spatial::PoseDriver::Tracker(tcfg)
+    } else if let Some(p) = arg(args, "--pose") {
         match ReplayPose::from_jsonl(p) {
             Ok(rp) => rart_spatial::PoseDriver::Replay(rp),
             Err(e) => { eprintln!("❌ {e}"); return 1 }
@@ -389,7 +524,7 @@ fn cmd_play(args: &[String]) -> i32 {
     } else if args.iter().any(|a| a == "--pose-stdin") {
         rart_spatial::PoseDriver::StdinJsonl
     } else {
-        rart_spatial::PoseDriver::Static(StaticPose::yaw_deg(yaw).0)
+        rart_spatial::PoseDriver::Static(StaticPose::yaw_deg(effective_yaw).0)
     };
 
     let (device, device_fs, device_ch) =
@@ -431,6 +566,14 @@ fn cmd_play(args: &[String]) -> i32 {
              if (audio.fs - device_fs).abs() >= 0.5 { " → 重采样至设备率" } else { "" });
     println!("场景       声源 {} @ {:?} ⇒ 听者 {:?}",
              scene.sources[src_idx].name, scene.sources[src_idx].pos, scene.listener);
+    if face_source {
+        if let Some(sec) = calibrate_bias_s {
+            println!("头追校准   开机保持当前姿态静止 {:.1} s，自动标定零偏{}并对齐声源方向（世界 yaw {:.1}°）",
+                     sec, if calibrate_mount { "与水平安装外参" } else { "" }, source_yaw_deg);
+        } else {
+            println!("头追对齐   开机瞬时姿态自动对齐声源方向（世界 yaw {:.1}°）", source_yaw_deg);
+        }
+    }
     println!("延迟预算   位姿缓冲 {:.2} ms + 卷积块 {:.2} ms + 宿主输出缓冲",
              pose_buffer_ms, conv_ms);
     for w in &eng.diag.warnings {
@@ -440,7 +583,7 @@ fn cmd_play(args: &[String]) -> i32 {
     let rt_cfg = rart_spatial::RealtimeConfig {
         pose_buffer_us: (pose_buffer_ms.max(0.0) * 1e3).round() as u64,
         max_turn_dps: 800.0,
-        initial_pose: StaticPose::yaw_deg(yaw).0,
+        initial_pose: StaticPose::yaw_deg(effective_yaw).0,
         gain: 10f64.powf(gain_db / 20.0) as f32,
         looping,
         tail_drain_s: max_t60,
@@ -467,6 +610,24 @@ fn cmd_play(args: &[String]) -> i32 {
                 "回调最慢 {} µs（块预算 {:.0} µs）| 峰值 {:.1} dBFS | 削波样本 {}",
                 s.max_callback_us, conv_ms * 1e3, s.peak_dbfs, s.clipped_samples
             );
+            if let Some(ts) = &s.tracker_snapshot {
+                println!(
+                    "头追状态   {} | 输出 {} 帧 | 重锚 {} 次 | 降级/恢复 {}/{} | CRC错 {} | 丢失帧 {}",
+                    ts.mode,
+                    ts.poses_emitted,
+                    ts.recenter_count,
+                    ts.degrade_count,
+                    ts.recover_count,
+                    ts.telemetry.bad_crc,
+                    ts.telemetry.seq_gaps,
+                );
+                let b = ts.calibration.gyro_bias_dps;
+                let m = ts.calibration.mount_ypr_deg;
+                println!(
+                    "标定档案   mount=[{:.1}, {:.1}, {:.1}]° | gyro_bias=[{:.3}, {:.3}, {:.3}] dps | yaw_tare={:.1}°",
+                    m[0], m[1], m[2], b[0], b[1], b[2], ts.calibration.yaw_tare_deg
+                );
+            }
             0
         }
         Err(e) => {

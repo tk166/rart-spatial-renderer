@@ -503,3 +503,161 @@ fn clock_sync_tracks_nonzero_imu_epoch_and_drift_zero_alloc() {
         "非零 IMU 时间戳未正确锚定/同步：误差 {err_deg:.2}°"
     );
 }
+
+#[test]
+fn rp2040_real_capture_through_tracker_to_callback_is_zero_alloc() {
+    use std::path::Path;
+    use std::time::Duration;
+    use rart_spatial::{
+        open_backend, BackendConfig, CalibrationStatus, TrackerConfig, TrackerProcessor,
+    };
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../261211-rart-core/tests/fixtures/link_1600hz_3mbaud.bin");
+    assert!(
+        fixture.exists(),
+        "缺少实板抓包测试固件 {}",
+        fixture.display()
+    );
+
+    let mut tcfg = TrackerConfig {
+        backend: BackendConfig::Rp2040Bin {
+            path: fixture.to_string_lossy().into_owned(),
+            realtime_pacing: false,
+        },
+        output_hz: 400.0,
+        startup_bias_cal_s: Some(0.5),
+        ..Default::default()
+    };
+    tcfg.calibration.mount_ypr_deg = [0.0, 5.0, -3.0];
+
+    let mut backend = open_backend(&tcfg.backend).expect("open Rp2040BinBackend");
+    let (mut proc, handle) = TrackerProcessor::new(tcfg);
+
+    let fs = 48000.0;
+    let block = 128;
+    let eng = make_engine(fs, block);
+    let (mut pose_tx, pose_rx) = pose_channel(512);
+    let stats = RealtimeStats::new();
+    let pcm = tone_pcm(48000, fs, 440.0);
+    let cfg = RealtimeConfig {
+        pose_buffer_us: 3000,
+        max_turn_dps: 800.0,
+        initial_pose: Quat::IDENTITY,
+        gain: 0.8,
+        looping: true,
+        tail_drain_s: 0.0,
+    };
+    let mut cb = RealtimeCallback::new(eng, pose_rx, pcm, cfg, stats.clone());
+    let mut buf = vec![0.0f32; block * 2];
+
+    // 预热 2 个音频回调
+    cb.fill_interleaved(&mut buf, 2);
+    cb.fill_interleaved(&mut buf, 2);
+
+    let mut events = Vec::with_capacity(64);
+    let mut recentered = false;
+    let mut total_audio_calls = 0usize;
+    let mut max_allocs = 0usize;
+    let mut max_deallocs = 0usize;
+
+    while backend
+        .poll(Duration::from_millis(10), &mut events)
+        .expect("poll bin")
+    {
+        let mut pushed_now = 0usize;
+        for ev in events.drain(..) {
+            if let Some(stamp) = proc.process_event(ev) {
+                let _ = pose_tx.try_push(stamp);
+                pushed_now += 1;
+            }
+        }
+        if !recentered && proc.last_mode().is_some() {
+            handle.recenter().expect("send recenter");
+            recentered = true;
+        }
+        if pushed_now > 0 {
+            ALLOCS.store(0, Ordering::SeqCst);
+            DEALLOCS.store(0, Ordering::SeqCst);
+            COUNTING.with(|c| c.set(true));
+            cb.fill_interleaved(&mut buf, 2);
+            COUNTING.with(|c| c.set(false));
+            max_allocs = max_allocs.max(ALLOCS.load(Ordering::SeqCst));
+            max_deallocs = max_deallocs.max(DEALLOCS.load(Ordering::SeqCst));
+            total_audio_calls += 1;
+        }
+    }
+
+    assert_eq!(max_allocs, 0, "RP2040 实时回调路径发生堆分配");
+    assert_eq!(max_deallocs, 0, "RP2040 实时回调路径发生堆释放");
+    assert!(total_audio_calls >= 50, "应驱动至少 50 次音频回调，实际 {total_audio_calls}");
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.telemetry.bad_crc, 0, "实板抓包不应出现 CRC 错帧");
+    assert!(snap.poses_emitted > 500, "应产出节流后 ~400 Hz 位姿，实际 {}", snap.poses_emitted);
+    assert!(snap.recenter_count >= 1, "GUI/Handle 重锚应生效");
+    assert!(
+        matches!(snap.calibration_status, CalibrationStatus::Completed { .. }),
+        "启动 0.5 s 静止零偏校准应在 10 s 实板抓包上完成，实际 {:?}",
+        snap.calibration_status
+    );
+    assert!(
+        stats.poses_consumed.load(Ordering::Relaxed) >= 100,
+        "音频线程应消费到真实 IMU 位姿"
+    );
+
+    // 验证断流 tick 保护（P1-2，验证硬件任意开机时基与静默时长解耦）
+    let stale_out = proc
+        .tick_silence(200.0)
+        .expect("tick_silence should transition to Frozen");
+    assert!(
+        matches!(stale_out.mode, rart_core::pose::mode::TrackMode::Frozen),
+        "长时间断流后 tick_silence 应切入 Frozen，实际 {:?}",
+        stale_out.mode
+    );
+}
+
+#[test]
+fn airpods_fused_jsonl_through_tracker_with_mount_and_recenter() {
+    use rart_spatial::{parse_tracker_jsonl_line, TrackerConfig, TrackerProcessor};
+
+    let mut tcfg = TrackerConfig::default();
+    tcfg.output_hz = 1000.0;
+    tcfg.calibration.mount_ypr_deg = [0.0, 0.0, 0.0];
+    let (mut proc, handle) = TrackerProcessor::new(tcfg);
+
+    let q30 = Quat::from_ypr_deg(30.0, 0.0, 0.0);
+    // 首帧建立基准（ModeSelector 契约首帧 STATIC），次帧进入 TRACKING 并输出 30°
+    let line0 = format!(
+        r#"{{"t_us":5000,"q":[{},{},{},{}]}}"#,
+        q30.w, q30.x, q30.y, q30.z
+    );
+    let _ = proc.process_event(parse_tracker_jsonl_line(&line0, 5_000, 5_000_000).unwrap());
+
+    let line1 = format!(
+        r#"{{"t_us":10000,"q":[{},{},{},{}]}}"#,
+        q30.w, q30.x, q30.y, q30.z
+    );
+    let ev1 = parse_tracker_jsonl_line(&line1, 10_000, 10_000_000).expect("parse fused jsonl");
+    let st1 = proc.process_event(ev1).expect("emit pose 1");
+    let (yaw1, _, _) = st1.q.to_ypr_deg();
+    assert!((yaw1 - 30.0).abs() < 0.2, "初始偏航应为 30°，实际 {yaw1:.2}°");
+
+    // 经开放 JSONL 控制命令触发一键重锚（模拟 AirPods / GUI 归零）
+    let ev_cmd = parse_tracker_jsonl_line(r#"{"cmd":"recenter"}"#, 15_000, 15_000_000)
+        .expect("parse cmd");
+    let _ = proc.process_event(ev_cmd);
+
+    let line2 = format!(
+        r#"{{"t_us":20000,"q":[{},{},{},{}]}}"#,
+        q30.w, q30.x, q30.y, q30.z
+    );
+    let ev2 = parse_tracker_jsonl_line(&line2, 20_000, 20_000_000).expect("parse fused jsonl 2");
+    let st2 = proc.process_event(ev2).expect("emit pose 2");
+    let (yaw2, _, _) = st2.q.to_ypr_deg();
+    assert!(yaw2.abs() < 0.2, "recenter 后同方向应归零为 0°，实际 {yaw2:.2}°");
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.recenter_count, 1);
+    assert_eq!(snap.mode, "TRACKING");
+}
