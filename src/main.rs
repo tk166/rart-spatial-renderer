@@ -50,12 +50,49 @@ fn arg<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
+fn validate_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            if i + 1 >= args.len() {
+                return Err(format!("参数 `{a}` 缺少取值"));
+            }
+            i += 2;
+        } else if bool_flags.contains(&a) {
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(format!("未知参数 `{a}`"));
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn parse_opt<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    match args.iter().position(|a| a == flag) {
+        None => Ok(default),
+        Some(i) => {
+            let v = args.get(i + 1).ok_or_else(|| format!("参数 `{flag}` 缺少取值"))?;
+            v.parse::<T>().map_err(|e| format!("参数 `{flag}` 取值 `{v}` 非法: {e}"))
+        }
+    }
+}
+
 fn cmd_scene() -> i32 {
     println!("{}", Scene::default().to_json_pretty());
     0
 }
 
 fn cmd_info(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(args, &[], &[]) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
     let Some(dir) = args.get(1) else { eprintln!("用法: rart-spatial info <bundle_dir>"); return 2 };
     let b = match rart_core::bundle::Bundle::read(dir) {
         Ok(b) => b,
@@ -70,15 +107,22 @@ fn cmd_info(args: &[String]) -> i32 {
              b.materials.materials.keys().cloned().collect::<Vec<_>>().join(", "));
     println!("极点       {} 个（{} 个带）", b.poles.modes.len(),
              b.poles.modes.iter().map(|m| m.band).collect::<std::collections::BTreeSet<_>>().len());
-    // `[S1-B]` 产物里的 `band_summary`（EDC）优先；没有才退回极点口径。
-    // `[为什么]` `pole_t60_bands` 给的是**等权调和平均**（CR2 = 0.54 s），
-    // 与官方 1.345 s 差 −60 % —— 而报告/引擎都已经改用 EDC 了，
-    // 只有这里还印第三个数字，正是"同一份产物三个数"的老病。
+    // `[S1-B / Phase C]` 产物里的 `band_summary`（EDC）优先；老产物无 summary 时按统一
+    // `band_t60_summary(..., SlowestPole, None)` 降级并明示非 ISO 口径（杜绝调和平均与 band==0 下溢）。
     if b.poles.band_summary.is_empty() {
-        let (t, _, n) = rart_core::render::late::pole_t60_bands(
-            &b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect::<Vec<_>>(), 6);
-        println!("逐带 T60    {}（⚠️ 极点调和平均，非 ISO 口径）",
-                 (0..6).map(|i| if t[i].is_finite() { format!("{:.2}s/{}", t[i], n[i]) } else { "—".into() })
+        let pairs: Vec<(usize, f64)> = b
+            .poles
+            .modes
+            .iter()
+            .filter_map(|m| (m.band as usize).checked_sub(1).map(|bi| (bi, m.t60)))
+            .collect();
+        let summary = rart_core::render::late::band_t60_summary(
+            &pairs,
+            rart_core::T60Summary::SlowestPole,
+            None,
+        );
+        println!("逐带 T60    {}（⚠️ slowest-pole 降级，缺 band_summary，非 ISO 口径）",
+                 (0..6).map(|i| if summary[i].t60.is_finite() { format!("{:.2}s/{}", summary[i].t60, summary[i].count) } else { "—".into() })
                      .collect::<Vec<_>>().join(" "));
     } else {
         let cells: Vec<String> = b.poles.band_summary.iter().map(|s| {
@@ -103,10 +147,18 @@ fn cmd_info(args: &[String]) -> i32 {
 }
 
 fn cmd_render(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(
+        args,
+        &["--bundle", "--hrtf", "--in", "--out", "--scene", "--pose", "--yaw-deg", "--src", "--tail-s"],
+        &[],
+    ) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
     let (Some(bundle_dir), Some(hrtf), Some(inp), Some(outp)) =
         (arg(args, "--bundle"), arg(args, "--hrtf"), arg(args, "--in"), arg(args, "--out"))
     else {
-        eprintln!("用法: rart-spatial render --bundle <dir> --hrtf <x.sahrf> --in <in.wav> --out <out.wav>");
+        eprintln!("用法: rart-spatial render --bundle <dir> --hrtf <x.sahrf> --in <in.wav> --out <out.wav> [--scene <scene.json>] [--pose <poses.jsonl>] [--yaw-deg <deg>] [--src 0] [--tail-s 1.0]");
         return 2;
     };
     let scene = match arg(args, "--scene") {
@@ -116,9 +168,20 @@ fn cmd_render(args: &[String]) -> i32 {
         },
         None => Scene::default(),
     };
-    let src_idx: usize = arg(args, "--src").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let yaw: f64 = arg(args, "--yaw-deg").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let tail_s: f64 = arg(args, "--tail-s").and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).max(0.0);
+    let src_idx: usize = match parse_opt(args, "--src", 0usize) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let yaw: f64 = match parse_opt(args, "--yaw-deg", 0.0f64) {
+        Ok(v) if v.is_finite() => v,
+        Ok(v) => { eprintln!("❌ --yaw-deg 必须为有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let tail_s: f64 = match parse_opt(args, "--tail-s", 1.0f64) {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        Ok(v) => { eprintln!("❌ --tail-s 必须为非负有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
 
     let b = match rart_core::bundle::Bundle::read(bundle_dir) {
         Ok(b) => b,
@@ -246,6 +309,18 @@ fn cmd_devices() -> i32 {
 
 #[cfg(feature = "realtime")]
 fn cmd_play(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(
+        args,
+        &[
+            "--bundle", "--hrtf", "--in", "--scene", "--pose", "--orbit-dps",
+            "--yaw-deg", "--src", "--block", "--pose-buffer-ms", "--gain-db",
+            "--device", "--duration-s",
+        ],
+        &["--pose-stdin", "--loop"],
+    ) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
     let (Some(bundle_dir), Some(hrtf), Some(inp)) =
         (arg(args, "--bundle"), arg(args, "--hrtf"), arg(args, "--in"))
     else {
@@ -265,17 +340,41 @@ fn cmd_play(args: &[String]) -> i32 {
         },
         None => Scene::default(),
     };
-    let src_idx: usize = arg(args, "--src").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let block: usize = arg(args, "--block").and_then(|v| v.parse().ok()).unwrap_or(128);
+    let src_idx: usize = match parse_opt(args, "--src", 0usize) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let block: usize = match parse_opt(args, "--block", 128usize) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
     if !block.is_power_of_two() || block < 32 {
         eprintln!("❌ --block 必须是 ≥32 的 2 的幂（实际 {block}）");
         return 2;
     }
-    let pose_buffer_ms: f64 = arg(args, "--pose-buffer-ms").and_then(|v| v.parse().ok()).unwrap_or(3.0);
-    let gain_db: f64 = arg(args, "--gain-db").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let pose_buffer_ms: f64 = match parse_opt(args, "--pose-buffer-ms", 3.0f64) {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        Ok(v) => { eprintln!("❌ --pose-buffer-ms 必须为非负有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let gain_db: f64 = match parse_opt(args, "--gain-db", 0.0f64) {
+        Ok(v) if v.is_finite() => v,
+        Ok(v) => { eprintln!("❌ --gain-db 必须为有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
     let looping = args.iter().any(|a| a == "--loop");
-    let max_duration_s: Option<f64> = arg(args, "--duration-s").and_then(|v| v.parse().ok());
-    let yaw: f64 = arg(args, "--yaw-deg").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let max_duration_s: Option<f64> = match arg(args, "--duration-s") {
+        None => None,
+        Some(s) => match s.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
+            _ => { eprintln!("❌ --duration-s 必须为正有限数（实际 `{s}`）"); return 2 }
+        },
+    };
+    let yaw: f64 = match parse_opt(args, "--yaw-deg", 0.0f64) {
+        Ok(v) if v.is_finite() => v,
+        Ok(v) => { eprintln!("❌ --yaw-deg 必须为有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
 
     let driver = if let Some(p) = arg(args, "--pose") {
         match ReplayPose::from_jsonl(p) {
