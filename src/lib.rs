@@ -20,7 +20,7 @@ pub mod realtime;
 pub mod scene;
 pub mod wav;
 
-pub use engine::{align_band_t60, align_bands, BinauralEngine, Diag};
+pub use engine::{align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine};
 pub use pose::{PoseFrame, PoseSource, ReplayPose, StaticPose};
 pub use realtime::{
     parse_pose_jsonl_line, resample_mono, PoseDriver, RealtimeCallback, RealtimeConfig,

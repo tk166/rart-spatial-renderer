@@ -102,6 +102,7 @@ fn box_bundle() -> Bundle {
             paths: None,
         },
         kernels: None,
+        fem_modes: None,
         topology: Topology {
             open_edges: 0,
             nonmanifold_edges: 0,
@@ -209,6 +210,51 @@ fn realtime_callback_is_strictly_zero_alloc_under_rotation_and_odd_buffers() {
     assert!(poses >= 200, "SPSC 位姿应被消费，实际 {poses}");
     assert!(updates >= 5, "转动 90° 应触发多次 IR crossfade，实际 {updates}");
     assert!(energy > 1e-3, "回调输出不应为静音");
+}
+
+#[test]
+fn multi_source_shared_fdn_is_strictly_zero_alloc_under_rotation() {
+    let fs = 48000.0;
+    let block = 128;
+    let b = box_bundle();
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.25],
+        sources: vec![
+            rart_spatial::Source { name: "s0".into(), pos: [2.0, 2.5, 1.25], gain_db: 0.0 },
+            rart_spatial::Source { name: "s1".into(), pos: [2.0, 0.5, 1.25], gain_db: -3.0 },
+        ],
+    };
+    let map = hrtf();
+    let mut eng = rart_spatial::MultiSourceEngine::new(&b, &scene, &map, fs, block).unwrap();
+    let x0 = tone_pcm(block, fs, 440.0);
+    let x1 = tone_pcm(block, fs, 880.0);
+    let mut ol = vec![0.0f32; block];
+    let mut or = vec![0.0f32; block];
+
+    // 预热 2 块后清零计数器，连续旋转 64 块（每块转 3°，触发持续 HRIR crossfade）
+    for _ in 0..2 {
+        eng.render_block_into(&[&x0, &x1], Quat::IDENTITY, &mut ol, &mut or);
+    }
+
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
+
+    let mut energy = 0.0f64;
+    for k in 0..64 {
+        let q = rart_spatial::StaticPose::yaw_deg(k as f64 * 3.0).0;
+        eng.render_block_into(&[&x0, &x1], q, &mut ol, &mut or);
+        for i in 0..block {
+            energy += (ol[i] as f64).powi(2) + (or[i] as f64).powi(2);
+        }
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let allocs = ALLOCS.load(Ordering::SeqCst);
+    let deallocs = DEALLOCS.load(Ordering::SeqCst);
+    assert_eq!(allocs, 0, "MultiSourceEngine 热路径发生 {allocs} 次堆分配！");
+    assert_eq!(deallocs, 0, "MultiSourceEngine 热路径发生 {deallocs} 次堆释放！");
+    assert!(energy > 1e-3, "MultiSourceEngine 输出不应为静音");
 }
 
 #[test]

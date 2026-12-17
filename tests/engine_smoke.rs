@@ -59,6 +59,7 @@ fn box_bundle() -> Bundle {
         poles: Poles { modes: vec![], modes_per_band: Default::default(),
                         band_summary: Vec::new(), paths: None },
         kernels: None,
+        fem_modes: None,
         topology: Topology {
             open_edges: 0, nonmanifold_edges: 0, degenerate_triangles: 0,
             surface_m2: 2.0 * (x as f64 * y as f64 + y as f64 * z as f64 + x as f64 * z as f64),
@@ -569,4 +570,139 @@ fn engine_auto_resamples_hrtf_at_44100_and_96000() {
         println!("fs={fs}: 左侧声源 ILD={ild:+.2} dB");
         assert!(ild > 1.0, "fs={fs} 下左侧声源应左耳更响，实得 ILD={ild:+.2} dB");
     }
+}
+
+/// **Phase D 门禁**：当 `.sabundle` 包含独立 `fem_modes.bin` 时，`BinauralEngine`
+/// 自动启用低频声压模态路（`ModalDrive::Pressure`），`diag.n_modal > 0`，并在本征频率处呈现清晰谐振。
+#[test]
+fn bundle_with_fem_modes_activates_pressure_modal_path() {
+    let dir = std::env::temp_dir().join(format!("rart_spatial_fem_modes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut b = box_bundle();
+    // 在 4×3×2.5 m 房间网格上放入 1 阶 95 Hz 声压驻波模态（均匀振型 ψ=1，M_n 匹配房间体积）
+    let f0 = 95.0f64;
+    let c = 343.0f64;
+    let vol = 30.0f64;
+    let mass_norm = vol / (c * c); // (1/c²) ∫ 1² dV
+    b.fem_modes = Some(rart_core::bundle::FemModes {
+        dims: [3, 3, 2],
+        origin: [0.0, 0.0, 0.0],
+        spacing: 2.5,
+        freq_hz: vec![f0],
+        zeta: vec![0.03],
+        mass_norm: vec![mass_norm],
+        psi: vec![1.0f32; 3 * 3 * 2],
+    });
+    b.write(&dir).expect("write bundle with fem_modes");
+    let b_read = Bundle::read(&dir).expect("read bundle with fem_modes");
+
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s".into(),
+            pos: [0.5, 0.5, 0.5],
+            gain_db: 0.0,
+        }],
+    };
+    let map = hrtf();
+    let fs = 48000.0;
+    let block = 128;
+    let eng = BinauralEngine::new(&b_read, &scene, &map, 0, fs, block).expect("engine");
+    assert_eq!(eng.diag.n_modal, 1, "应启用 1 阶 FEM 模态");
+    assert!(
+        eng.diag.modal_disabled_reason.is_empty(),
+        "启用 fem_modes 时禁用原因应为空，实得 {:?}",
+        eng.diag.modal_disabled_reason
+    );
+
+    // 用 95 Hz 纯音激励 vs 55 Hz 远离谐振纯音激励，95 Hz 稳态输出必须显著更强
+    let eval_tone = |freq: f64| -> f64 {
+        let mut e = BinauralEngine::new(&b_read, &scene, &map, 0, fs, block).unwrap();
+        let n = block * 160;
+        let x: Vec<f32> = (0..n)
+            .map(|k| (2.0 * std::f64::consts::PI * freq * k as f64 / fs).sin() as f32)
+            .collect();
+        let mut ol = vec![0.0f32; block];
+        let mut or = vec![0.0f32; block];
+        let mut energy = 0.0f64;
+        for (bi, ch) in x.chunks(block).enumerate() {
+            e.render_block_into(ch, Quat::IDENTITY, &mut ol, &mut or);
+            if bi >= 80 {
+                energy += ol.iter().chain(or.iter()).map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+        }
+        energy
+    };
+    let e_res = eval_tone(f0);
+    let e_off = eval_tone(55.0);
+    println!("FEM 模态路验证：95 Hz 谐振能量={e_res:.3e} vs 55 Hz 非谐振={e_off:.3e}");
+    assert!(
+        e_res > e_off * 4.0,
+        "95 Hz FEM 本征模态处响应应显著高于 55 Hz：res={e_res:.3e} off={e_off:.3e}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **Phase D 门禁**：多声源共享房间 FDN 渲染图（`MultiSourceEngine`）
+/// 必须满足：① 左/右声源独立定位正确；② 严格线性叠加（双源同播 == 左独奏 + 右独奏）；③ 共享晚场尾正常衰减。
+#[test]
+fn multi_source_shared_fdn_spatial_separation_and_superposition() {
+    let b = box_bundle();
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.25],
+        sources: vec![
+            rart_spatial::Source { name: "left".into(), pos: [2.0, 2.5, 1.25], gain_db: 0.0 },
+            rart_spatial::Source { name: "right".into(), pos: [2.0, 0.5, 1.25], gain_db: 0.0 },
+        ],
+    };
+    let map = hrtf();
+    let (fs, block) = (48000.0, 128);
+    let n = block * 32;
+    let mut x0 = noise(block * 16, 0xA11CE);
+    x0.resize(n, 0.0);
+    let mut x1 = noise(block * 16, 0xB0B0B);
+    x1.resize(n, 0.0);
+    let zeros = vec![0.0f32; n];
+
+    let run = |a: &[f32], b_sig: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let mut eng = rart_spatial::MultiSourceEngine::new(&b, &scene, &map, fs, block).unwrap();
+        assert_eq!(eng.num_sources(), 2);
+        let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut bl, mut br) = (vec![0.0f32; block], vec![0.0f32; block]);
+        for k in (0..n).step_by(block) {
+            eng.render_block_into(&[&a[k..k + block], &b_sig[k..k + block]], Quat::IDENTITY, &mut bl, &mut br);
+            l.extend_from_slice(&bl);
+            r.extend_from_slice(&br);
+        }
+        (l, r)
+    };
+
+    let (l_left, r_left) = run(&x0, &zeros);
+    let (l_right, r_right) = run(&zeros, &x1);
+    let (l_both, r_both) = run(&x0, &x1);
+
+    let energy = |v: &[f32]| v.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
+    let ild_left = 10.0 * (energy(&l_left[..block * 16]) / energy(&r_left[..block * 16]).max(1e-30)).log10();
+    let ild_right = 10.0 * (energy(&l_right[..block * 16]) / energy(&r_right[..block * 16]).max(1e-30)).log10();
+    assert!(ild_left > 1.5, "左声源应偏左耳：ILD={ild_left:+.2} dB");
+    assert!(ild_right < -1.5, "右声源应偏右耳：ILD={ild_right:+.2} dB");
+
+    // 严格线性叠加：双源同播 == 左独奏 + 右独奏（共享 FDN 为 LTI）
+    let max_err = l_both
+        .iter()
+        .zip(r_both.iter())
+        .enumerate()
+        .map(|(i, (&lb, &rb))| {
+            (lb - (l_left[i] + l_right[i]))
+                .abs()
+                .max((rb - (r_left[i] + r_right[i])).abs())
+        })
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-5, "多声源共享 FDN 应满足严格线性叠加，实得最大误差 {max_err:.3e}");
+
+    // 停播后半段必须存在非零共享混响尾
+    let tail_energy = energy(&l_both[block * 20..]) + energy(&r_both[block * 20..]);
+    assert!(tail_energy > 1e-6, "多声源共享 FDN 混响尾不应为零：{tail_energy:.3e}");
 }

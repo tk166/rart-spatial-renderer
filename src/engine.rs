@@ -235,17 +235,38 @@ impl BinauralEngine {
         // "该房间在哪个频率以下统计场不成立"的**物理事实**，与"我们有没有 FEM 模态"无关。
         let t60_lf = if t_pole[0].is_finite() { t_pole[0] } else { late_field.t60[0] };
         let f_x = rart_core::room::crossover::suggest_crossover(
-            volume, surface, t60_lf.max(0.1), 343.0).f_x.unwrap_or(f64::NAN);
-        let modal_params: Vec<(f64, f64, f64)> = Vec::new();
-        let modal_disabled_reason =
-            "MoD-ART 能量包络极点 ≠ FEM 声压驻波；需 .sabundle 的 fem_modes 段（S0-D）";
+            volume, surface, t60_lf.max(0.1), c).f_x.unwrap_or(f64::NAN);
+        // `[PLAN23_1 Phase D]` 仅当产物包含独立 `fem_modes.bin`（真 FEM 声压本征模态）时启用低频模态路，
+        // 且严格走 1 m 声压参考口径（`ModalDrive::Pressure`，无 `×jω` 微分倾斜）；
+        // 绝不将 MoD-ART 能量包络极点误喂给声压谐振器（保留 S0-D 架构红线）。
+        let (modal_params, modal_disabled_reason) = if let Some(fm) = &bundle.fem_modes {
+            let max_hz = if f_x.is_finite() && f_x > 20.0 { f_x * 1.5 } else { 300.0 };
+            let mut params = fm.eval_pressure_params(src.pos, dst, max_hz);
+            for p in &mut params {
+                p.2 *= gain;
+            }
+            if params.is_empty() {
+                (params, "产物 fem_modes 段在交叉频率以下无有效模态".to_string())
+            } else {
+                (params, String::new())
+            }
+        } else {
+            (
+                Vec::new(),
+                "产物不含独立 fem_modes 段（MoD-ART 能量包络极点 ≠ FEM 声压驻波，S0-D）".to_string(),
+            )
+        };
 
         let cfg = EngineConfig {
             direct,
             early: early_out.clone(),
             diffuse: Vec::new(),
-            // ⛔ 恒 None（见上方 S0-D 说明）
-            modal: if modal_params.is_empty() { None } else { Some((modal_params.clone(), f_x)) },
+            modal: if modal_params.is_empty() {
+                None
+            } else {
+                let fx_use = if f_x.is_finite() && f_x > 20.0 { f_x } else { 200.0 };
+                Some((modal_params.clone(), fx_use))
+            },
             crossfade_width_oct: 1.0 / 3.0,
             crossfade_power: true,
             tail: Some(tail),
@@ -260,7 +281,13 @@ impl BinauralEngine {
         } else {
             std::borrow::Cow::Borrowed(map)
         };
-        let s_cfg = SpatialConfig { block, fs, ir_update_deg: 2.0, diffuse_coherence: 0.3 };
+        let s_cfg = SpatialConfig {
+            block,
+            fs,
+            ir_update_deg: 2.0,
+            diffuse_coherence: 0.3,
+            modal_drive: rart_core::render::graph::ModalDrive::Pressure,
+        };
         let renderer = SpatialRenderer::new(&map_use, cfg, s_cfg);
 
         Ok(Self {
@@ -297,6 +324,338 @@ impl BinauralEngine {
     /// 只读诊断：返回直达声与全部一阶早期反射的相对延迟（秒）。
     pub fn direct_and_early_delays_s(&self) -> (f64, Vec<f64>) {
         self.renderer.direct_and_early_delays_s()
+    }
+}
+
+/// **多声源共享房间 FDN 双耳渲染引擎**（`PLAN23_1 Phase D`）。
+///
+/// # 架构特性
+/// 1. 房间几何、平面组、吸声表与重采样后 HRTF 表仅构造一次；
+/// 2. 每个声源拥有独立的直达声 + 一阶镜像早期反射 + 可选 FEM 声压模态路 + 逐路头追 HRTF；
+/// 3. **全场景共享一套 16 路正交 FDN 晚期混响与扩散场双耳卷积器**（按各声源增益线性混入），
+///    相比为每个声源复制 FDN 节省 `(K-1)/K` 晚场 CPU 开销且保持物理一致的共享房间尾；
+/// 4. 稳态与头动热路径 [`Self::render_block_into`] **严格零堆分配**。
+pub struct MultiSourceEngine {
+    pub fs: f64,
+    pub block: usize,
+    sources: Vec<SpatialRenderer>,
+    source_gains: Vec<f64>,
+    shared_fdn: rart_core::render::late::FdnLate,
+    diffuse_l: rart_core::hrtf::conv::Convolver,
+    diffuse_r: rart_core::hrtf::conv::Convolver,
+    diffuse_coherence: f64,
+    /// 各声源的建引擎诊断
+    pub diag: Vec<Diag>,
+    /// 共享房间 FDN 的 6 带 T60（秒）
+    pub shared_t60: [f64; N_BANDS],
+    // ── 预分配零堆分配热路径缓冲 ──
+    src_l: Vec<f32>,
+    src_r: Vec<f32>,
+    late_mix: Vec<f64>,
+    late_chans: Vec<Vec<f64>>,
+    late_in_l: Vec<f32>,
+    late_in_r: Vec<f32>,
+    conv_l: Vec<f32>,
+    conv_r: Vec<f32>,
+}
+
+impl MultiSourceEngine {
+    /// 以全向声源构建多声源共享 FDN 引擎。
+    pub fn new(
+        bundle: &Bundle,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+    ) -> Result<Self, String> {
+        let omni = Directivity::omni();
+        let dirs: Vec<(&Directivity, [f64; 3])> =
+            vec![(&omni, [1.0, 0.0, 0.0]); scene.sources.len()];
+        Self::new_with_sources(bundle, scene, map, fs, block, &dirs)
+    }
+
+    /// 为场景中所有声源构建共享房间 FDN 双耳引擎（可逐声源指定指向性与朝向）。
+    pub fn new_with_sources(
+        bundle: &Bundle,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+        source_dirs: &[(&Directivity, [f64; 3])],
+    ) -> Result<Self, String> {
+        scene.validate()?;
+        if scene.sources.is_empty() {
+            return Err("多声源场景至少需要 1 个声源".into());
+        }
+        if source_dirs.len() != scene.sources.len() {
+            return Err(format!(
+                "指向性数组长度 {} ≠ 场景声源数 {}",
+                source_dirs.len(),
+                scene.sources.len()
+            ));
+        }
+
+        let convention = rart_core::Convention::default();
+        let dst = scene.listener;
+        let mesh = mesh_from_bundle(bundle)?;
+        let names: Vec<String> = bundle.materials.materials.keys().cloned().collect();
+        let (alpha, scatter, base_warnings) = align_bands(bundle);
+        let absorber = Absorber::new(names.clone(), alpha).with_scatter(scatter);
+
+        let mut areas = vec![0.0f64; names.len()];
+        let mut surface = 0.0f64;
+        for t in 0..mesh.faces.len() {
+            let a = mesh.area(t);
+            surface += a;
+            let mi = bundle.geometry.material_ids.get(t).copied().unwrap_or(0) as usize;
+            if mi < areas.len() {
+                areas[mi] += a;
+            }
+        }
+        let volume = bundle.topology.volume_m3;
+        let air = rart_core::phys::air::AirParams {
+            temperature_c: bundle.manifest.recipe.air_temperature_c.unwrap_or(20.0),
+            relative_humidity_pct: bundle.manifest.recipe.air_humidity_pct.unwrap_or(50.0),
+            pressure_kpa: 101.325,
+            band_eval: match bundle.manifest.recipe.air_band_eval.as_deref() {
+                Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
+                _ => rart_core::phys::air::BandFreqEval::Center,
+            },
+        };
+        let c = (331.3 + 0.606 * air.temperature_c).max(200.0);
+        let m_air: [f64; N_BANDS] = std::array::from_fn(|b| {
+            air.m_per_m_at_band(rart_core::room::absorption::OCTAVE_CENTERS_HZ[b])
+        });
+        let late_field = LateField::with_air(volume, surface, &areas, &absorber, air);
+        let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
+        let shared_tail = LateTail::build_pressure(&late_field, t_pole);
+        let shared_t60 = shared_tail.t60;
+        let t60_lf = if t_pole[0].is_finite() { t_pole[0] } else { late_field.t60[0] };
+        let f_x = rart_core::room::crossover::suggest_crossover(volume, surface, t60_lf.max(0.1), c)
+            .f_x
+            .unwrap_or(f64::NAN);
+
+        // 平面组与重采样 HRTF 表全场景仅构建一次
+        let groups = early::plane_groups(&mesh, 0.5, 1e-3);
+        let mut hrtf_warn = Vec::new();
+        let map_use = if (map.fs as f64 - fs).abs() > 0.5 {
+            hrtf_warn.push(format!(
+                "HRTF 采样率 {:.0} Hz 与引擎采样率 {:.0} Hz 不同，已在加载期自动窗控 sinc 重采样",
+                map.fs, fs
+            ));
+            std::borrow::Cow::Owned(map.resample_to(fs as f32))
+        } else {
+            std::borrow::Cow::Borrowed(map)
+        };
+
+        let mut sources = Vec::with_capacity(scene.sources.len());
+        let mut source_gains = Vec::with_capacity(scene.sources.len());
+        let mut diag = Vec::with_capacity(scene.sources.len());
+        let (lo, hi) = bbox(&mesh);
+
+        for (si, src) in scene.sources.iter().enumerate() {
+            let (dir, aim) = source_dirs[si];
+            let gain = 10f64.powf(src.gain_db / 20.0);
+            source_gains.push(gain);
+
+            let mut warnings = base_warnings.clone();
+            warnings.extend(hrtf_warn.iter().cloned());
+            for (label, p) in [("声源", src.pos), ("听者", dst)] {
+                for k in 0..3 {
+                    if p[k] < lo[k] - 1e-6 || p[k] > hi[k] + 1e-6 {
+                        warnings.push(format!(
+                            "{label} {p:?} 在房间包围盒外（{lo:?}…{hi:?}）——单位对吗？"
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let r = dist(src.pos, dst);
+            let direct_delay_s = r / c;
+            let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
+            let direct = Tap::pressure_dir(
+                0.0,
+                r,
+                std::array::from_fn(|b| gain * g_direct[b] * (-0.5 * m_air[b] * r).exp()),
+                unit(sub(src.pos, dst)),
+                "direct",
+            );
+
+            let taps = early::first_order(
+                &mesh,
+                &groups,
+                src.pos,
+                dst,
+                &EarlyOpts { c, ..EarlyOpts::default() },
+            );
+            let mut early_out = Vec::with_capacity(taps.len());
+            for t in &taps {
+                let refl = absorber.reflect(t);
+                let g_emit = dir.gain(unit(sub(t.point, src.pos)), aim);
+                let path_len = (t.d1 + t.d2).max(1e-6);
+                let mut amp = refl.specular;
+                for b in 0..N_BANDS {
+                    amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
+                }
+                early_out.push(tap_from_early(t, amp, dst, direct_delay_s));
+            }
+
+            let (modal_params, modal_disabled_reason) = if let Some(fm) = &bundle.fem_modes {
+                let max_hz = if f_x.is_finite() && f_x > 20.0 { f_x * 1.5 } else { 300.0 };
+                let mut params = fm.eval_pressure_params(src.pos, dst, max_hz);
+                for p in &mut params {
+                    p.2 *= gain;
+                }
+                if params.is_empty() {
+                    (params, "产物 fem_modes 段在交叉频率以下无有效模态".to_string())
+                } else {
+                    (params, String::new())
+                }
+            } else {
+                (
+                    Vec::new(),
+                    "产物不含独立 fem_modes 段（MoD-ART 能量包络极点 ≠ FEM 声压驻波，S0-D）"
+                        .to_string(),
+                )
+            };
+
+            let cfg = EngineConfig {
+                direct,
+                early: early_out.clone(),
+                diffuse: Vec::new(),
+                modal: if modal_params.is_empty() {
+                    None
+                } else {
+                    let fx_use = if f_x.is_finite() && f_x > 20.0 { f_x } else { 200.0 };
+                    Some((modal_params.clone(), fx_use))
+                },
+                crossfade_width_oct: 1.0 / 3.0,
+                crossfade_power: true,
+                // ⛔ 各声源不单独建 FDN，共享全局一套房间 FDN
+                tail: None,
+                late_transition: None,
+            };
+            let s_cfg = SpatialConfig {
+                block,
+                fs,
+                ir_update_deg: 2.0,
+                diffuse_coherence: 0.3,
+                modal_drive: rart_core::render::graph::ModalDrive::Pressure,
+            };
+            sources.push(SpatialRenderer::new(&map_use, cfg, s_cfg));
+            diag.push(Diag {
+                n_early: early_out.len(),
+                n_groups: groups.len(),
+                direct_delay_ms: r / c * 1e3,
+                t60_sabine: late_field.t60,
+                material_names: names.clone(),
+                room_volume_m3: volume,
+                room_surface_m2: surface,
+                warnings,
+                n_modal: modal_params.len(),
+                f_x,
+                modal_disabled_reason,
+                t60_summary_method: tail_method.join(","),
+                t60_acceptable: tail_acceptable,
+                directivity: dir.source.clone(),
+            });
+        }
+
+        // 共享房间 FDN + 扩散场双耳卷积器（仅 1 套！）
+        let shared_fdn = rart_core::render::late::FdnLate::new(&shared_tail, fs, 2, 20.0, None);
+        let d_hrir = map_use.diffuse_hrir();
+        let il = rart_core::hrtf::apply_delay_sinc(
+            &d_hrir.taps_l,
+            d_hrir.delay_l,
+            rart_core::hrtf::DELAY_HALF,
+        );
+        let ir = rart_core::hrtf::apply_delay_sinc(
+            &d_hrir.taps_r,
+            d_hrir.delay_r,
+            rart_core::hrtf::DELAY_HALF,
+        );
+        let diffuse_l = rart_core::hrtf::conv::Convolver::new(block, &il);
+        let diffuse_r = rart_core::hrtf::conv::Convolver::new(block, &ir);
+
+        Ok(Self {
+            fs,
+            block,
+            sources,
+            source_gains,
+            shared_fdn,
+            diffuse_l,
+            diffuse_r,
+            diffuse_coherence: 0.3,
+            diag,
+            shared_t60,
+            src_l: vec![0.0f32; block],
+            src_r: vec![0.0f32; block],
+            late_mix: vec![0.0f64; block],
+            late_chans: vec![vec![0.0f64; block]; 2],
+            late_in_l: vec![0.0f32; block],
+            late_in_r: vec![0.0f32; block],
+            conv_l: vec![0.0f32; block],
+            conv_r: vec![0.0f32; block],
+        })
+    }
+
+    pub fn num_sources(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// **严格零堆分配**渲染一块多声源信号（`inputs.len() == num_sources()`，每路长 `block`）。
+    pub fn render_block_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        let n = self.block;
+        assert_eq!(inputs.len(), self.sources.len(), "输入路数必须等于声源数");
+        assert_eq!(out_l.len(), n);
+        assert_eq!(out_r.len(), n);
+
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        self.late_mix.fill(0.0);
+
+        for (si, x) in inputs.iter().enumerate() {
+            assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
+            self.sources[si].process_into(x, q, &mut self.src_l, &mut self.src_r);
+            let g = self.source_gains[si];
+            for k in 0..n {
+                out_l[k] += self.src_l[k];
+                out_r[k] += self.src_r[k];
+                let v = x[k];
+                if v.is_finite() {
+                    self.late_mix[k] += g * v as f64;
+                }
+            }
+        }
+
+        self.shared_fdn.process_mono_into(&self.late_mix, &mut self.late_chans);
+        let coh = self.diffuse_coherence.clamp(0.0, 1.0);
+        let side = (1.0 - coh * coh).max(0.0).sqrt();
+        for k in 0..n {
+            let l0 = self.late_chans[0][k];
+            self.late_in_l[k] = l0 as f32;
+            self.late_in_r[k] = (coh * l0 + side * self.late_chans[1][k]) as f32;
+        }
+        self.diffuse_l.process_into(&self.late_in_l, &mut self.conv_l);
+        self.diffuse_r.process_into(&self.late_in_r, &mut self.conv_r);
+        for k in 0..n {
+            out_l[k] += self.conv_l[k];
+            out_r[k] += self.conv_r[k];
+        }
+    }
+
+    pub fn render_block(&mut self, inputs: &[&[f32]], q: Quat) -> (Vec<f32>, Vec<f32>) {
+        let mut l = vec![0.0f32; self.block];
+        let mut r = vec![0.0f32; self.block];
+        self.render_block_into(inputs, q, &mut l, &mut r);
+        (l, r)
     }
 }
 
