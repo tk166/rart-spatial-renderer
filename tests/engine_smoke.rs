@@ -706,3 +706,80 @@ fn multi_source_shared_fdn_spatial_separation_and_superposition() {
     let tail_energy = energy(&l_both[block * 20..]) + energy(&r_both[block * 20..]);
     assert!(tail_energy > 1e-6, "多声源共享 FDN 混响尾不应为零：{tail_energy:.3e}");
 }
+
+/// **Phase 3 门禁 (`REV-P1-4`)**：1-source `MultiSourceEngine` 在含 `fem_modes` 的产物上
+/// 必须与 `BinauralEngine` 的 6 带 RMS 一致（< 0.5 dB），确保共享 FDN 已施加
+/// `conserve_first_order` 与 `f_x` 高通、无低频重复叠加。
+#[test]
+fn multi_source_single_with_fem_modes_matches_binaural_engine_per_band() {
+    use rart_core::render::split::Lr4Split;
+    use rart_core::room::absorption::OCTAVE_CENTERS_HZ;
+
+    let mut b = box_bundle();
+    let c = 343.0f64;
+    let vol = 30.0f64;
+    let mass_norm = vol / (c * c);
+    b.fem_modes = Some(rart_core::bundle::FemModes {
+        dims: [3, 3, 2],
+        origin: [0.0, 0.0, 0.0],
+        spacing: 2.5,
+        freq_hz: vec![95.0, 145.0],
+        zeta: vec![0.03, 0.035],
+        mass_norm: vec![mass_norm, mass_norm],
+        psi: vec![1.0f32; 2 * 3 * 3 * 2],
+    });
+
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s0".into(),
+            pos: [0.6, 0.7, 0.8],
+            gain_db: -3.0,
+        }],
+    };
+    let map = hrtf();
+    let (fs, block) = (48000.0, 128);
+    let n_blocks = 240; // ~0.64 s
+    let x = noise(block * n_blocks, 0x1234_5678);
+
+    let mut bin = BinauralEngine::new(&b, &scene, &map, 0, fs, block).expect("binaural");
+    let mut multi = rart_spatial::MultiSourceEngine::new(&b, &scene, &map, fs, block).expect("multi");
+    assert_eq!(bin.diag.n_modal, 2);
+    assert_eq!(multi.diag[0].n_modal, 2);
+
+    let (mut bl_all, mut br_all) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len()));
+    let (mut ml_all, mut mr_all) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len()));
+    let (mut ol, mut or) = (vec![0.0f32; block], vec![0.0f32; block]);
+
+    for ch in x.chunks(block) {
+        bin.render_block_into(ch, Quat::IDENTITY, &mut ol, &mut or);
+        bl_all.extend_from_slice(&ol);
+        br_all.extend_from_slice(&or);
+
+        multi.render_block_into(&[ch], Quat::IDENTITY, &mut ol, &mut or);
+        ml_all.extend_from_slice(&ol);
+        mr_all.extend_from_slice(&or);
+    }
+
+    let to_f64 = |v: &[f32]| -> Vec<f64> { v.iter().map(|&s| s as f64).collect() };
+    let sp = Lr4Split::new(fs, OCTAVE_CENTERS_HZ);
+    let bin_l = sp.analyze(&to_f64(&bl_all));
+    let bin_r = sp.analyze(&to_f64(&br_all));
+    let mul_l = sp.analyze(&to_f64(&ml_all));
+    let mul_r = sp.analyze(&to_f64(&mr_all));
+
+    for (bi, &fc) in OCTAVE_CENTERS_HZ.iter().enumerate() {
+        let rms = |a: &[f64], b: &[f64]| -> f64 {
+            let e: f64 = a.iter().chain(b.iter()).map(|&v| v * v).sum();
+            (e / (a.len() + b.len()) as f64).sqrt().max(1e-30)
+        };
+        let r_bin = rms(&bin_l[bi], &bin_r[bi]);
+        let r_mul = rms(&mul_l[bi], &mul_r[bi]);
+        let diff_db = 20.0 * (r_mul / r_bin).log10();
+        println!("band {fc:.0} Hz: Binaural={r_bin:.4e} MultiSource={r_mul:.4e} diff={diff_db:+.4} dB");
+        assert!(
+            diff_db.abs() < 0.5,
+            "1-source MultiSourceEngine 与 BinauralEngine 在 {fc:.0} Hz 偏差过大：{diff_db:+.4} dB"
+        );
+    }
+}

@@ -341,6 +341,8 @@ pub struct MultiSourceEngine {
     sources: Vec<SpatialRenderer>,
     source_gains: Vec<f64>,
     shared_fdn: rart_core::render::late::FdnLate,
+    /// 当任意声源启用 `fem_modes` 时对共享 FDN 晚场施加与 `StreamEngine` 同阶的 `f_x` 高通（`REV-P1-4`）
+    shared_fdn_hp: Option<[rart_core::render::split::Biquad2; 2]>,
     diffuse_l: rart_core::hrtf::conv::Convolver,
     diffuse_r: rart_core::hrtf::conv::Convolver,
     diffuse_coherence: f64,
@@ -428,7 +430,7 @@ impl MultiSourceEngine {
         });
         let late_field = LateField::with_air(volume, surface, &areas, &absorber, air);
         let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
-        let shared_tail = LateTail::build_pressure(&late_field, t_pole);
+        let mut shared_tail = LateTail::build_pressure(&late_field, t_pole);
         let shared_t60 = shared_tail.t60;
         let t60_lf = if t_pole[0].is_finite() { t_pole[0] } else { late_field.t60[0] };
         let f_x = rart_core::room::crossover::suggest_crossover(volume, surface, t60_lf.max(0.1), c)
@@ -451,6 +453,8 @@ impl MultiSourceEngine {
         let mut sources = Vec::with_capacity(scene.sources.len());
         let mut source_gains = Vec::with_capacity(scene.sources.len());
         let mut diag = Vec::with_capacity(scene.sources.len());
+        let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
+        let mut shared_fx: Option<f64> = None;
         let (lo, hi) = bbox(&mesh);
 
         for (si, src) in scene.sources.iter().enumerate() {
@@ -498,7 +502,15 @@ impl MultiSourceEngine {
                 for b in 0..N_BANDS {
                     amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
                 }
-                early_out.push(tap_from_early(t, amp, dst, direct_delay_s));
+                let tap = tap_from_early(t, amp, dst, direct_delay_s);
+                if gain > 1e-12 {
+                    let inv_g = 1.0 / gain;
+                    for b in 0..N_BANDS {
+                        let ug = tap.gain[b] * inv_g;
+                        unit_early_spec_sq_sum[b] += ug * ug;
+                    }
+                }
+                early_out.push(tap);
             }
 
             let (modal_params, modal_disabled_reason) = if let Some(fm) = &bundle.fem_modes {
@@ -528,6 +540,7 @@ impl MultiSourceEngine {
                     None
                 } else {
                     let fx_use = if f_x.is_finite() && f_x > 20.0 { f_x } else { 200.0 };
+                    shared_fx = Some(fx_use);
                     Some((modal_params.clone(), fx_use))
                 },
                 crossfade_width_oct: 1.0 / 3.0,
@@ -562,8 +575,24 @@ impl MultiSourceEngine {
             });
         }
 
-        // 共享房间 FDN + 扩散场双耳卷积器（仅 1 套！）
+        // 共享房间 FDN 能量守恒（扣除各声源平均单位增益一阶镜面能量，与 BinauralEngine 单源同口径）
+        // 与可选 `f_x` 高通（有 `fem_modes` 时切除 `< f_x` 避免与模态路低频叠加 +3~+6 dB，`REV-P1-4`）
+        let n_src = scene.sources.len() as f64;
+        let avg_unit_early_spec_sq: [f64; N_BANDS] =
+            std::array::from_fn(|b| unit_early_spec_sq_sum[b] / n_src);
+        let (conserved_level_sq, _) = rart_core::render::late::conserve_first_order(
+            shared_tail.level_sq,
+            avg_unit_early_spec_sq,
+        );
+        shared_tail.level_sq = conserved_level_sq;
         let shared_fdn = rart_core::render::late::FdnLate::new(&shared_tail, fs, 2, 20.0, None);
+        let shared_fdn_hp = shared_fx.map(|fx| {
+            let fc = fx.clamp(20.0, fs * 0.45);
+            [
+                rart_core::render::split::Biquad2::butterworth(fs, fc, true),
+                rart_core::render::split::Biquad2::butterworth(fs, fc, true),
+            ]
+        });
         let d_hrir = map_use.diffuse_hrir();
         let il = rart_core::hrtf::apply_delay_sinc(
             &d_hrir.taps_l,
@@ -584,6 +613,7 @@ impl MultiSourceEngine {
             sources,
             source_gains,
             shared_fdn,
+            shared_fdn_hp,
             diffuse_l,
             diffuse_r,
             diffuse_coherence: 0.3,
@@ -636,6 +666,13 @@ impl MultiSourceEngine {
         }
 
         self.shared_fdn.process_mono_into(&self.late_mix, &mut self.late_chans);
+        if let Some(hp) = self.shared_fdn_hp.as_mut() {
+            for c in 0..2 {
+                for k in 0..n {
+                    self.late_chans[c][k] = hp[c].step(self.late_chans[c][k]);
+                }
+            }
+        }
         let coh = self.diffuse_coherence.clamp(0.0, 1.0);
         let side = (1.0 - coh * coh).max(0.0).sqrt();
         for k in 0..n {
