@@ -302,6 +302,7 @@ impl HeadTrackerBackend for Rp2040SerialBackend {
                         rx_crc_bad: self.link.stats.last_rx_stats.map(|r| r.crc_bad),
                         rx_ring_ovf: self.link.stats.last_rx_stats.map(|r| r.ring_ovf),
                         rx_boot_count: self.link.stats.last_rx_stats.map(|r| r.boot_count),
+                        rx_fwd_drop: self.link.stats.last_rx_stats.map(|r| r.fwd_drop),
                     }));
                 }
                 Ok(true)

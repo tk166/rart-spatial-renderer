@@ -170,6 +170,7 @@ pub struct BackendTelemetry {
     pub rx_crc_bad: Option<u32>,
     pub rx_ring_ovf: Option<u32>,
     pub rx_boot_count: Option<u16>,
+    pub rx_fwd_drop: Option<u32>,
 }
 
 impl BackendTelemetry {
@@ -178,6 +179,7 @@ impl BackendTelemetry {
         self.rx_crc_bad = Some(rx.crc_bad);
         self.rx_ring_ovf = Some(rx.ring_ovf);
         self.rx_boot_count = Some(rx.boot_count);
+        self.rx_fwd_drop = Some(rx.fwd_drop);
     }
 }
 

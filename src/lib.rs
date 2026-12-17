@@ -24,8 +24,8 @@ pub mod tracker;
 pub mod wav;
 
 pub use calibration::{
-    mount_quat_from_gravity, CalibrationProfile, CalibrationStatus, LiveBiasTracker,
-    StationaryCalibrator,
+    mount_quat_from_gravity, mount_quat_from_up_and_pitch_axis, CalibrationProfile,
+    CalibrationStatus, LiveBiasTracker, PitchAxisCalibrator, PitchAxisResult, StationaryCalibrator,
 };
 pub use engine::{align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine};
 pub use imu_serial::{

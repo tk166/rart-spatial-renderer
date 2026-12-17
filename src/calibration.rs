@@ -138,6 +138,288 @@ pub fn mount_quat_from_gravity(g_sensor: Vec3, mount_yaw_deg: f64) -> Option<Qua
     Some(q_yaw.mul(q_tilt).normalize())
 }
 
+/// 由 3×3 右手正交旋转矩阵 `m`（满足 `v_head = m * v_sensor`）构造单位四元数（Shepperd 法）。
+pub fn quat_from_rotation_matrix(m: [[f64; 3]; 3]) -> Quat {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        Quat::new(
+            0.25 * s,
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+        )
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).max(1e-12).sqrt() * 2.0;
+        Quat::new(
+            (m[2][1] - m[1][2]) / s,
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+        )
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).max(1e-12).sqrt() * 2.0;
+        Quat::new(
+            (m[0][2] - m[2][0]) / s,
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+        )
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).max(1e-12).sqrt() * 2.0;
+        Quat::new(
+            (m[1][0] - m[0][1]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+        )
+    };
+    q.normalize()
+}
+
+/// 由“静止重力上方向 `z_sensor`（`+Z_head`）”与“低头点头角速度轴 `y_sensor_hint`（`+Y_head` 左耳方向）”
+/// 唯一构造完整 3D 安装旋转四元数 `q_mount`（`sensor → head`，右手 `X前 / Y左 / Z上`）。
+pub fn mount_quat_from_up_and_pitch_axis(z_sensor: Vec3, y_sensor_hint: Vec3) -> Option<Quat> {
+    let zn = norm(z_sensor);
+    if zn < 1e-6 {
+        return None;
+    }
+    let z_s = scale(z_sensor, 1.0 / zn);
+    let y_proj = [
+        y_sensor_hint[0] - dot(y_sensor_hint, z_s) * z_s[0],
+        y_sensor_hint[1] - dot(y_sensor_hint, z_s) * z_s[1],
+        y_sensor_hint[2] - dot(y_sensor_hint, z_s) * z_s[2],
+    ];
+    let yn = norm(y_proj);
+    if yn < 1e-6 {
+        return None;
+    }
+    let y_s = scale(y_proj, 1.0 / yn);
+    let x_s = cross(y_s, z_s);
+    let xn = norm(x_s);
+    if xn < 1e-6 {
+        return None;
+    }
+    let x_s = scale(x_s, 1.0 / xn);
+    // R = [x_s^T; y_s^T; z_s^T]，保证 R * x_s = [1,0,0], R * y_s = [0,1,0], R * z_s = [0,0,1]
+    Some(quat_from_rotation_matrix([x_s, y_s, z_s]))
+}
+
+/// 点头动态轴系标定结果（完整 3D 安装旋转 + 诊断质量指标）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PitchAxisResult {
+    pub mount_ypr_deg: [f64; 3],
+    /// 检测到的点头总累积/峰谷角度幅度（度）。
+    pub excursion_deg: f64,
+    /// 水平面角速度主轴能量占比（`λ1/(λ1+λ2)`，越接近 1 说明点头轴向越纯）。
+    pub planarity: f64,
+    /// 首拍陀螺方向与低头峰值重力方向是否一致（交叉校验）。
+    pub accel_sign_agreed: bool,
+}
+
+/// 交互式“先低头再抬头”点头轴系标定器（配合 [`StationaryCalibrator`] 的 `+Z` 重力轴，
+/// 唯一解出任意贴装姿态 PCB 的完整三维安装外参 `mount_q`）。
+#[derive(Debug, Clone)]
+pub struct PitchAxisCalibrator {
+    z_s: Vec3,
+    u1: Vec3,
+    u2: Vec3,
+    gyro_bias_dps: Vec3,
+    m11: f64,
+    m12: f64,
+    m22: f64,
+    active_samples: usize,
+    total_samples: usize,
+    last_t_s: Option<f64>,
+    /// 实时累积的水平面角速度分量积分（用于首拍定号与当前点头进度展示）。
+    stroke_started: bool,
+    stroke_done: bool,
+    first_stroke_vec: Vec3,
+    first_stroke_peak_a: Vec3,
+    first_stroke_peak_tilt: f64,
+    first_stroke_angle_deg: f64,
+    total_path_deg: f64,
+}
+
+impl PitchAxisCalibrator {
+    /// 用步骤 1 测得的静止重力向量 `z_sensor` 与三轴零偏初始化。
+    pub fn new(z_sensor: Vec3, gyro_bias_dps: Vec3) -> Result<Self, String> {
+        let zn = norm(z_sensor);
+        if zn < 0.5 {
+            return Err("静止重力向量模长异常，无法初始化轴系标定器".into());
+        }
+        let z_s = scale(z_sensor, 1.0 / zn);
+        // 构造垂直于 z_s 的任意正交基 (u1, u2)
+        let helper = if z_s[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let u1_raw = cross(z_s, helper);
+        let u1 = scale(u1_raw, 1.0 / norm(u1_raw));
+        let u2 = cross(z_s, u1);
+        Ok(Self {
+            z_s,
+            u1,
+            u2,
+            gyro_bias_dps,
+            m11: 0.0,
+            m12: 0.0,
+            m22: 0.0,
+            active_samples: 0,
+            total_samples: 0,
+            last_t_s: None,
+            stroke_started: false,
+            stroke_done: false,
+            first_stroke_vec: [0.0; 3],
+            first_stroke_peak_a: z_s,
+            first_stroke_peak_tilt: 0.0,
+            first_stroke_angle_deg: 0.0,
+            total_path_deg: 0.0,
+        })
+    }
+
+    /// 喂入一帧未扣偏、未旋转的原始传感器样本。
+    pub fn feed(&mut self, t_s: f64, raw_accel_g: Vec3, raw_gyro_dps: Vec3) {
+        self.total_samples += 1;
+        let dt_s = match self.last_t_s {
+            Some(prev) => (t_s - prev).clamp(1e-4, 0.05),
+            None => 1.0 / 1615.0,
+        };
+        self.last_t_s = Some(t_s);
+
+        let g = [
+            raw_gyro_dps[0] - self.gyro_bias_dps[0],
+            raw_gyro_dps[1] - self.gyro_bias_dps[1],
+            raw_gyro_dps[2] - self.gyro_bias_dps[2],
+        ];
+        // 投影到垂直于重力轴 z_s 的水平面（剔除偶然的左右摇头分量）
+        let gz = dot(g, self.z_s);
+        let w = [
+            g[0] - gz * self.z_s[0],
+            g[1] - gz * self.z_s[1],
+            g[2] - gz * self.z_s[2],
+        ];
+        let wn = norm(w);
+
+        if wn > 8.0 {
+            let c1 = dot(w, self.u1);
+            let c2 = dot(w, self.u2);
+            self.m11 += c1 * c1;
+            self.m12 += c1 * c2;
+            self.m22 += c2 * c2;
+            self.active_samples += 1;
+            self.total_path_deg += wn * dt_s;
+        }
+
+        // 跟踪第一拍“低头”动作的角速度积分与最大倾斜时的加速度方向，用于无歧义定号
+        if !self.stroke_done {
+            if !self.stroke_started {
+                if wn > 15.0 {
+                    self.stroke_started = true;
+                }
+            }
+            if self.stroke_started {
+                let dtheta = scale(w, dt_s);
+                let proj = if norm(self.first_stroke_vec) > 2.0 {
+                    dot(w, scale(self.first_stroke_vec, 1.0 / norm(self.first_stroke_vec)))
+                } else {
+                    wn
+                };
+                // 一旦主方向角速度明显反向且此前已低头 ≥8°，标记第一拍低头结束
+                if self.first_stroke_angle_deg >= 8.0 && proj < -8.0 {
+                    self.stroke_done = true;
+                } else if proj > 0.0 {
+                    for i in 0..3 {
+                        self.first_stroke_vec[i] += dtheta[i];
+                    }
+                    self.first_stroke_angle_deg = norm(self.first_stroke_vec);
+                    let an = norm(raw_accel_g);
+                    if an > 0.5 && an < 1.5 {
+                        let a_unit = scale(raw_accel_g, 1.0 / an);
+                        let az = dot(a_unit, self.z_s);
+                        let a_perp = [
+                            a_unit[0] - az * self.z_s[0],
+                            a_unit[1] - az * self.z_s[1],
+                            a_unit[2] - az * self.z_s[2],
+                        ];
+                        let tilt = norm(a_perp);
+                        if tilt > self.first_stroke_peak_tilt {
+                            self.first_stroke_peak_tilt = tilt;
+                            self.first_stroke_peak_a = a_perp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 当前已检测到的点头角位移进度（度，供终端/GUI 实时反馈）。
+    pub fn progress_deg(&self) -> f64 {
+        self.first_stroke_angle_deg.max(self.total_path_deg * 0.5)
+    }
+
+    /// 结束采集并求解完整 3D 安装外参 `mount_q`，写入 `profile`。
+    pub fn finish(&self, profile: &mut CalibrationProfile) -> Result<PitchAxisResult, String> {
+        if self.active_samples < 30 || self.progress_deg() < 10.0 {
+            return Err(format!(
+                "未检测到足够幅度的点头动作（当前 {:.1}°，有效样本 {} 帧），请先向前低头约 30° 再抬回正前方",
+                self.progress_deg(),
+                self.active_samples
+            ));
+        }
+
+        // 2×2 对称矩阵闭式主特征值/特征向量
+        let trace = self.m11 + self.m22;
+        if trace <= 1e-6 {
+            return Err("水平面角速度能量为零，请做明显的前后点头动作".into());
+        }
+        let diff = self.m11 - self.m22;
+        let disc = (diff * diff + 4.0 * self.m12 * self.m12).sqrt();
+        let lam1 = 0.5 * (trace + disc);
+        let planarity = (lam1 / trace).clamp(0.0, 1.0);
+        if planarity < 0.70 {
+            return Err(format!(
+                "点头轴向不够单一（平面度 {:.0}% < 70%），请避免歪头、仅做正前方低头/抬头",
+                planarity * 100.0
+            ));
+        }
+
+        let phi = 0.5 * (2.0 * self.m12).atan2(diff);
+        let (sp, cp) = phi.sin_cos();
+        let mut y_s = [
+            cp * self.u1[0] + sp * self.u2[0],
+            cp * self.u1[1] + sp * self.u2[1],
+            cp * self.u1[2] + sp * self.u2[2],
+        ];
+        y_s = scale(y_s, 1.0 / norm(y_s));
+
+        // 极性定号：向前低头时角速度沿 +Y_head（左耳），同时加速度水平投影指向 -X_head，
+        // 故 cross(a_perp, z_s) 亦指向 +Y_head。
+        let gyro_sign = dot(self.first_stroke_vec, y_s);
+        let y_from_accel = cross(self.first_stroke_peak_a, self.z_s);
+        let accel_sign = dot(y_from_accel, y_s);
+
+        if gyro_sign < 0.0 {
+            y_s = scale(y_s, -1.0);
+        } else if gyro_sign.abs() < 1e-6 && accel_sign < 0.0 {
+            y_s = scale(y_s, -1.0);
+        }
+        let accel_sign_agreed = dot(y_from_accel, y_s) > 0.0;
+
+        let q_mount = mount_quat_from_up_and_pitch_axis(self.z_s, y_s)
+            .ok_or_else(|| "构造三维安装旋转四元数失败".to_string())?;
+        profile.set_mount_quat(q_mount);
+
+        Ok(PitchAxisResult {
+            mount_ypr_deg: profile.mount_ypr_deg,
+            excursion_deg: self.progress_deg(),
+            planarity,
+            accel_sign_agreed,
+        })
+    }
+}
+
 /// 交互式静止标定状态（可直接序列化暴露给未来 GUI 进度条与提示）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -231,6 +513,15 @@ impl StationaryCalibrator {
 
     pub fn status(&self) -> &CalibrationStatus {
         &self.status
+    }
+
+    /// 返回最近一次静止采样的平均加速度向量（g，传感器坐标系下，即 `+Z_head` 估计）。
+    pub fn mean_accel_g(&self) -> Option<Vec3> {
+        if self.n == 0 {
+            return None;
+        }
+        let nf = self.n as f64;
+        Some([self.sum_a[0] / nf, self.sum_a[1] / nf, self.sum_a[2] / nf])
     }
 
     /// 喂入一帧未扣偏、未旋转的原始传感器样本；校准结束时返回 `Some(true)` 并自动回写 `profile`。
@@ -443,5 +734,69 @@ mod tests {
         let q_dev = Quat::from_ypr_deg(105.0, 0.0, 0.0);
         let q_out = prof.apply_fused_pose(q_dev);
         assert!(q_out.angle_to(Quat::IDENTITY) < 1e-6);
+    }
+
+    #[test]
+    fn pitch_axis_calibrator_recovers_arbitrary_3d_pcb_mount() {
+        // 测试 4 种典型/极端贴装姿态（含 90° 侧贴、倒贴 180°、耳罩侧壁大倾角）
+        let cases = [
+            [0.0, 0.0, 0.0],
+            [90.0, 10.0, -15.0],
+            [-135.0, -25.0, 175.0],
+            [37.0, -62.0, 85.0],
+        ];
+        let true_bias = [0.45, -0.32, 0.78];
+
+        for [my, mp, mr] in cases {
+            let q_true = Quat::from_ypr_deg(my, mp, mr); // sensor → head
+            // 步骤 1：静止水平佩戴时，头体系重力比力 [0,0,1] 投影到传感器系
+            let z_sensor = q_true.rotate_inv([0.0, 0.0, 1.0]);
+
+            let mut pcal = PitchAxisCalibrator::new(z_sensor, true_bias).unwrap();
+            let mut prof = CalibrationProfile {
+                gyro_bias_dps: true_bias,
+                ..Default::default()
+            };
+
+            // 步骤 2：模拟先向前低头 +35°（0.8 s），再抬回 0°（0.8 s）
+            let n = 1600;
+            for i in 0..n {
+                let t = i as f64 / 1000.0;
+                let (pitch_deg, rate_dps) = if t < 0.8 {
+                    let s = t / 0.8;
+                    let ang = 35.0 * 0.5 * (1.0 - (std::f64::consts::PI * s).cos());
+                    let rate = 35.0 * 0.5 * (std::f64::consts::PI / 0.8) * (std::f64::consts::PI * s).sin();
+                    (ang, rate)
+                } else {
+                    let s = (t - 0.8) / 0.8;
+                    let ang = 35.0 * 0.5 * (1.0 + (std::f64::consts::PI * s).cos());
+                    let rate = -35.0 * 0.5 * (std::f64::consts::PI / 0.8) * (std::f64::consts::PI * s).sin();
+                    (ang, rate)
+                };
+                // 头体系下：绕 +Y 低头 pitch_deg，角速度 [0, rate_dps, 0]
+                let q_head = Quat::from_ypr_deg(0.0, pitch_deg, 0.0);
+                let a_head = q_head.rotate_inv([0.0, 0.0, 1.0]);
+                let g_head = [0.0, rate_dps, 0.0];
+                // 映回传感器系 + 叠加零偏
+                let a_sens = q_true.rotate_inv(a_head);
+                let g_sens_clean = q_true.rotate_inv(g_head);
+                let g_sens = [
+                    g_sens_clean[0] + true_bias[0],
+                    g_sens_clean[1] + true_bias[1],
+                    g_sens_clean[2] + true_bias[2],
+                ];
+                pcal.feed(t, a_sens, g_sens);
+            }
+
+            let res = pcal.finish(&mut prof).expect("应标定成功");
+            assert!(res.planarity > 0.99, "平面度应接近 1，实得 {}", res.planarity);
+            assert!(res.accel_sign_agreed, "陀螺与重力极性应一致");
+            let err = prof.mount_quat().angle_to(q_true);
+            assert!(
+                err < 0.5,
+                "贴装 [{my},{mp},{mr}] 标定误差过大：{err:.3}°（实得 {:?}）",
+                res.mount_ypr_deg
+            );
+        }
     }
 }

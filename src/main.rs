@@ -13,6 +13,7 @@ fn main() {
         Some("render") => cmd_render(&args),
         Some("scene") => cmd_scene(),
         Some("tracker-config") => cmd_tracker_config(),
+        Some("calibrate") => cmd_calibrate(&args),
         Some("devices") => cmd_devices(),
         Some("play") => cmd_play(&args),
         Some("-h" | "--help" | "help") => {
@@ -34,6 +35,8 @@ fn usage_text() -> &'static str {
      \x20 rart-spatial info    <bundle_dir>\n\
      \x20 rart-spatial scene             # 打印示例场景 JSON\n\
      \x20 rart-spatial tracker-config    # 打印示例开放头追与标定配置 JSON\n\
+     \x20 rart-spatial calibrate --imu <auto|/dev/cu.usbmodem*> [--out <cal.json>]\n\
+     \x20                      # 交互式三步标定（静止零偏/重力 → 点头三维轴系 → 左右摇头核验）\n\
      \x20 rart-spatial render  --bundle <dir> --hrtf <x.sahrf> [--scene <scene.json>]\n\
      \x20                      --in <in.wav> --out <out.wav> [--pose <poses.jsonl>]\n\
      \x20                      [--yaw-deg <deg>] [--src 0]\n\
@@ -43,8 +46,8 @@ fn usage_text() -> &'static str {
      \x20                       --tracker-config <cfg.json> | --pose <poses.jsonl> |\n\
      \x20                       --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
      \x20                      [--calibration <cal.json>] [--mount-ypr <y,p,r>]\n\
-     \x20                      [--calibrate-bias-s <sec>] [--calibrate-mount] [--face-source]\n\
-     \x20                      [--save-calibration <cal.json>]\n\
+     \x20                      [--calibrate-wizard] [--calibrate-bias-s <sec>] [--calibrate-mount]\n\
+     \x20                      [--face-source] [--save-calibration <cal.json>]\n\
      \x20                      [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
      \x20                      [--loop] [--device <name>] [--duration-s <sec>]\n\
      \n\
@@ -109,6 +112,286 @@ fn cmd_tracker_config() -> i32 {
         }
         Err(e) => {
             eprintln!("❌ 序列化示例配置失败: {e}");
+            1
+        }
+    }
+}
+
+fn wait_enter_sync(prompt: &str) -> Result<(), String> {
+    use std::io::Write;
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("读取终端输入失败: {e}"))?;
+    Ok(())
+}
+
+fn spawn_wait_enter() -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = tx.send(());
+    });
+    rx
+}
+
+fn drain_backend(backend: &mut dyn rart_spatial::HeadTrackerBackend, dur: std::time::Duration) {
+    let t0 = std::time::Instant::now();
+    let mut evs = Vec::with_capacity(64);
+    while t0.elapsed() < dur {
+        evs.clear();
+        let _ = backend.poll(std::time::Duration::from_millis(20), &mut evs);
+    }
+}
+
+/// 交互式三步三维头追标定向导：
+/// 1) 静止 2.0 s → 三轴陀螺零偏 + 重力上方向 `+Z`；
+/// 2) 先向前低头再抬回正前方 → 完整 3D 安装旋转外参 `mount_q`（确定 `X前/Y左/Z上` 三正交轴）；
+/// 3) 左右摇头实时显示 `yaw/pitch/roll` 核验方向，摆正朝向后按回车确认并立即保存档案。
+fn run_interactive_imu_calibration(
+    port_spec: &str,
+    stationary_s: f64,
+    save_path: Option<&str>,
+    will_play: bool,
+) -> Result<(rart_spatial::CalibrationProfile, String), String> {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    use rart_spatial::{
+        CalibrationProfile, CalibrationStatus, HeadTrackerBackend, PitchAxisCalibrator,
+        Rp2040SerialBackend, StationaryCalibrator, TrackerConfig, TrackerEvent, TrackerProcessor,
+    };
+
+    let resolved_port = if port_spec.eq_ignore_ascii_case("auto") || port_spec.is_empty() {
+        rart_spatial::autodetect_rp2040_port()?
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        port_spec.to_string()
+    };
+    let mut backend = Rp2040SerialBackend::open(&resolved_port)?;
+    let mut profile = CalibrationProfile {
+        device_id: "rp2040-icm45686".into(),
+        ..Default::default()
+    };
+
+    println!("\n================ 头追交互式三维标定向导 ================");
+    println!("设备端口   {resolved_port}");
+    println!("坐标系约定 X前 / Y左 / Z上（左转 yaw+，低头 pitch+，右歪 roll+）\n");
+
+    // ── 步骤 1/3：静止标定（三轴零偏 + 重力上方向 +Z）────────────────────────
+    let z_sensor = loop {
+        wait_enter_sync(&format!(
+            "【标定 1/3 · 静止基准】请戴好耳机、正对前方保持头部静止，按【回车】开始采集（{stationary_s:.1} s）..."
+        ))?;
+        drain_backend(&mut backend, Duration::from_millis(150));
+
+        let mut stat = StationaryCalibrator::new();
+        stat.start(stationary_s, true, 0.0);
+        let mut evs = Vec::with_capacity(64);
+        let mut last_print = Instant::now();
+        let mut ok_flag = None;
+
+        while ok_flag.is_none() {
+            evs.clear();
+            backend.poll(Duration::from_millis(50), &mut evs)?;
+            for ev in evs.drain(..) {
+                if let TrackerEvent::RawImu {
+                    head_us,
+                    accel_g,
+                    gyro_dps,
+                    temp_c,
+                    ..
+                } = ev
+                {
+                    if let Some(ok) =
+                        stat.feed(head_us as f64 * 1e-6, accel_g, gyro_dps, temp_c, &mut profile)
+                    {
+                        ok_flag = Some(ok);
+                        break;
+                    }
+                }
+            }
+            if last_print.elapsed() >= Duration::from_millis(120) {
+                if let CalibrationStatus::Collecting { progress, samples } = stat.status() {
+                    print!("\r  采集中 {:3.0}%（{} 帧）...", progress * 100.0, samples);
+                    let _ = std::io::stdout().flush();
+                }
+                last_print = Instant::now();
+            }
+        }
+        println!();
+
+        if ok_flag == Some(true) {
+            let z = stat
+                .mean_accel_g()
+                .ok_or_else(|| "静止标定缺少加速度均值".to_string())?;
+            let b = profile.gyro_bias_dps;
+            println!(
+                "  ✅ 静止标定成功：三轴零偏=[{:+.3}, {:+.3}, {:+.3}] dps | 重力方向=[{:+.3}, {:+.3}, {:+.3}] g",
+                b[0], b[1], b[2], z[0], z[1], z[2]
+            );
+            break z;
+        } else {
+            if let CalibrationStatus::Rejected { reason } = stat.status() {
+                println!("  ⚠️ 静止标定未通过：{reason}");
+            }
+            println!("  请重新保持静止后重试。\n");
+        }
+    };
+
+    // ── 步骤 2/3：点头轴系标定（完整 3D 安装旋转外参 X前/Y左/Z上）──────────────
+    println!();
+    loop {
+        wait_enter_sync(
+            "【标定 2/3 · 三维轴系】按【回车】开始后，请【先向前低头约 30° 看桌面，再抬回正前方】（可做 1–2 次）...",
+        )?;
+        drain_backend(&mut backend, Duration::from_millis(120));
+
+        let mut pcal = PitchAxisCalibrator::new(z_sensor, profile.gyro_bias_dps)?;
+        let enter_rx = spawn_wait_enter();
+        let mut evs = Vec::with_capacity(64);
+        let mut last_print = Instant::now();
+
+        println!("  👉 现在请【先向前低头约 30° 再抬回正前方】，动作完成后按【回车】结束采集...");
+        loop {
+            if enter_rx.try_recv().is_ok() {
+                break;
+            }
+            evs.clear();
+            backend.poll(Duration::from_millis(50), &mut evs)?;
+            for ev in evs.drain(..) {
+                if let TrackerEvent::RawImu {
+                    head_us,
+                    accel_g,
+                    gyro_dps,
+                    ..
+                } = ev
+                {
+                    pcal.feed(head_us as f64 * 1e-6, accel_g, gyro_dps);
+                }
+            }
+            if last_print.elapsed() >= Duration::from_millis(100) {
+                print!(
+                    "\r  已检测到点头幅度 {:5.1}°（建议 ≥20°）| 完成后按【回车】...   ",
+                    pcal.progress_deg()
+                );
+                let _ = std::io::stdout().flush();
+                last_print = Instant::now();
+            }
+        }
+        println!();
+
+        match pcal.finish(&mut profile) {
+            Ok(res) => {
+                let m = res.mount_ypr_deg;
+                println!(
+                    "  ✅ 三维轴系标定成功：mount_ypr=[{:+.1}, {:+.1}, {:+.1}]° | 幅度 {:.1}° | 平面度 {:.0}% | 极性核验 {}",
+                    m[0],
+                    m[1],
+                    m[2],
+                    res.excursion_deg,
+                    res.planarity * 100.0,
+                    if res.accel_sign_agreed { "✅ 一致" } else { "⚠️ 仅陀螺定号" }
+                );
+                break;
+            }
+            Err(e) => {
+                println!("  ⚠️ 轴系标定未通过：{e}");
+                println!("  请重新执行步骤 2。\n");
+            }
+        }
+    }
+
+    // ── 步骤 3/3：左右摇头实时核验 + 正对声源按回车确认 ───────────────────────
+    println!();
+    println!(
+        "【标定 3/3 · 左右摇头核验】请左右摇头/轻点头确认屏幕角度方向（左转 yaw+ / 右转 yaw- / 低头 pitch+）；"
+    );
+    println!(
+        "  确认无误后，请【正对前方声源】并按【回车】{}...",
+        if will_play { "立即开始播放" } else { "完成保存" }
+    );
+    drain_backend(&mut backend, Duration::from_millis(100));
+
+    let preview_cfg = TrackerConfig {
+        output_hz: 100.0,
+        calibration: profile.clone(),
+        recenter_on_start: true,
+        reference_yaw_deg: 0.0,
+        ..Default::default()
+    };
+    let (mut proc, _handle) = TrackerProcessor::new(preview_cfg);
+    let enter_rx = spawn_wait_enter();
+    let mut evs = Vec::with_capacity(64);
+    let mut last_print = Instant::now();
+    let mut last_ypr = [0.0f64; 3];
+
+    loop {
+        if enter_rx.try_recv().is_ok() {
+            break;
+        }
+        evs.clear();
+        backend.poll(Duration::from_millis(50), &mut evs)?;
+        for ev in evs.drain(..) {
+            if let Some(st) = proc.process_event(ev) {
+                let (y, p, r) = st.q.to_ypr_deg();
+                last_ypr = [y, p, r];
+            }
+        }
+        if last_print.elapsed() >= Duration::from_millis(70) {
+            let dir_hint = if last_ypr[0] > 5.0 {
+                "左转"
+            } else if last_ypr[0] < -5.0 {
+                "右转"
+            } else {
+                "正前"
+            };
+            print!(
+                "\r  实时姿态: yaw={:+6.1}°({})  pitch={:+5.1}°  roll={:+5.1}° | 正对前方按【回车】...   ",
+                last_ypr[0], dir_hint, last_ypr[1], last_ypr[2]
+            );
+            let _ = std::io::stdout().flush();
+            last_print = Instant::now();
+        }
+    }
+    println!();
+
+    // 标定确认即刻落盘，不依赖播放正常退出（防 Ctrl+C 丢档案）
+    if let Some(path) = save_path {
+        profile.to_json_file(path)?;
+        println!("  💾 标定档案已保存至 {path}");
+    }
+    println!("========================================================\n");
+
+    Ok((profile, resolved_port))
+}
+
+fn cmd_calibrate(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(args, &["--imu", "--out", "--stationary-s"], &[]) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
+    let port = arg(args, "--imu").unwrap_or("auto");
+    let out = arg(args, "--out");
+    let stat_s: f64 = match parse_opt(args, "--stationary-s", 2.0f64) {
+        Ok(v) if v.is_finite() && v >= 0.5 => v,
+        Ok(v) => { eprintln!("❌ --stationary-s 须 ≥ 0.5（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    match run_interactive_imu_calibration(port, stat_s, out, false) {
+        Ok((prof, _)) => {
+            if out.is_none() {
+                if let Ok(s) = serde_json::to_string_pretty(&prof) {
+                    println!("{s}");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("❌ 标定失败: {e}");
             1
         }
     }
@@ -362,7 +645,7 @@ fn cmd_play(args: &[String]) -> i32 {
             "--device", "--duration-s", "--imu", "--imu-bin", "--tracker-config",
             "--calibration", "--mount-ypr", "--calibrate-bias-s", "--save-calibration",
         ],
-        &["--pose-stdin", "--loop", "--calibrate-mount", "--face-source"],
+        &["--pose-stdin", "--loop", "--calibrate-mount", "--calibrate-wizard", "--face-source"],
     ) {
         eprintln!("❌ {e}");
         return 2;
@@ -374,8 +657,9 @@ fn cmd_play(args: &[String]) -> i32 {
             "用法: rart-spatial play --bundle <dir> --hrtf <x.sahrf> --in <in.wav> [--scene <scene.json>]\n\
              \x20     [--imu <auto|/dev/cu.usbmodem*> | --imu-bin <cap.bin> | --tracker-config <cfg.json> |\n\
              \x20      --pose <poses.jsonl> | --orbit-dps <dps> | --pose-stdin | --yaw-deg <deg>]\n\
-             \x20     [--calibration <cal.json>] [--mount-ypr <y,p,r>] [--calibrate-bias-s <sec>]\n\
-             \x20     [--calibrate-mount] [--face-source] [--save-calibration <cal.json>]\n\
+             \x20     [--calibration <cal.json>] [--mount-ypr <y,p,r>] [--calibrate-wizard]\n\
+             \x20     [--calibrate-bias-s <sec>] [--calibrate-mount] [--face-source]\n\
+             \x20     [--save-calibration <cal.json>]\n\
              \x20     [--src 0] [--block 128] [--pose-buffer-ms 3.0] [--gain-db 0.0]\n\
              \x20     [--loop] [--device <name>] [--duration-s <sec>]"
         );
@@ -433,6 +717,7 @@ fn cmd_play(args: &[String]) -> i32 {
         },
     };
     let calibrate_mount = args.iter().any(|a| a == "--calibrate-mount");
+    let calibrate_wizard = args.iter().any(|a| a == "--calibrate-wizard");
     let face_source = args.iter().any(|a| a == "--face-source");
     let source_yaw_deg = if let Some(s) = scene.sources.get(src_idx) {
         (s.pos[1] - scene.listener[1])
@@ -448,6 +733,7 @@ fn cmd_play(args: &[String]) -> i32 {
         || arg(args, "--calibration").is_some()
         || arg(args, "--mount-ypr").is_some()
         || calibrate_bias_s.is_some()
+        || calibrate_wizard
         || arg(args, "--save-calibration").is_some();
 
     let driver = if has_tracker_opts {
@@ -497,7 +783,35 @@ fn cmd_play(args: &[String]) -> i32 {
                 Err(e) => { eprintln!("❌ {e}"); return 2 }
             }
         }
-        if let Some(sec) = calibrate_bias_s {
+        if calibrate_wizard {
+            let port_spec = match &tcfg.backend {
+                rart_spatial::BackendConfig::Rp2040Serial { port } => port.clone(),
+                _ => {
+                    eprintln!("❌ --calibrate-wizard 仅支持 --imu 实机串口模式");
+                    return 2;
+                }
+            };
+            let stat_s = calibrate_bias_s.unwrap_or(2.0);
+            match run_interactive_imu_calibration(
+                &port_spec,
+                stat_s,
+                arg(args, "--save-calibration"),
+                true,
+            ) {
+                Ok((prof, resolved_port)) => {
+                    tcfg.calibration = prof;
+                    tcfg.backend = rart_spatial::BackendConfig::Rp2040Serial {
+                        port: resolved_port,
+                    };
+                    tcfg.startup_bias_cal_s = None;
+                    tcfg.recenter_on_start = true;
+                }
+                Err(e) => {
+                    eprintln!("❌ 交互式标定失败: {e}");
+                    return 1;
+                }
+            }
+        } else if let Some(sec) = calibrate_bias_s {
             tcfg.startup_bias_cal_s = Some(sec);
             tcfg.startup_calibrate_mount_tilt = calibrate_mount;
         }
@@ -567,7 +881,9 @@ fn cmd_play(args: &[String]) -> i32 {
     println!("场景       声源 {} @ {:?} ⇒ 听者 {:?}",
              scene.sources[src_idx].name, scene.sources[src_idx].pos, scene.listener);
     if face_source {
-        if let Some(sec) = calibrate_bias_s {
+        if calibrate_wizard {
+            println!("头追校准   已完成交互式三维标定，当前正对方向已对齐声源（世界 yaw {:.1}°）", source_yaw_deg);
+        } else if let Some(sec) = calibrate_bias_s {
             println!("头追校准   开机保持当前姿态静止 {:.1} s，自动标定零偏{}并对齐声源方向（世界 yaw {:.1}°）",
                      sec, if calibrate_mount { "与水平安装外参" } else { "" }, source_yaw_deg);
         } else {
