@@ -20,12 +20,14 @@ pub mod imu_serial;
 pub mod pose;
 pub mod realtime;
 pub mod scene;
+pub mod session;
 pub mod tracker;
 pub mod wav;
 
 pub use calibration::{
     mount_quat_from_gravity, mount_quat_from_up_and_pitch_axis, CalibrationProfile,
-    CalibrationStatus, LiveBiasTracker, PitchAxisCalibrator, PitchAxisResult, StationaryCalibrator,
+    CalibrationStatus, LiveBiasTracker, PitchAxisCalibrationStatus, PitchAxisCalibrator,
+    PitchAxisResult, StationaryCalibrator,
 };
 pub use engine::{align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine};
 pub use imu_serial::{
@@ -34,12 +36,16 @@ pub use imu_serial::{
 };
 pub use pose::{PoseFrame, PoseSource, ReplayPose, StaticPose};
 pub use realtime::{
-    parse_pose_jsonl_line, resample_mono, PoseDriver, RealtimeCallback, RealtimeConfig,
-    RealtimeStats,
+    engine_swap_channel, parse_pose_jsonl_line, resample_mono, AudioEngine, EngineSwapRx,
+    EngineSwapTx, HotSwapPayload, PoseDriver, RealtimeCallback, RealtimeConfig, RealtimeControls,
+    RealtimeStats, MAX_LIVE_SOURCES,
 };
 pub use scene::{Scene, Source};
+#[cfg(feature = "realtime")]
+pub use session::live::{SpatialSession, SpatialSessionConfig};
+pub use session::{SceneRebuildWorker, SceneUpdateRequest, TrackAudio};
 pub use tracker::{
-    parse_tracker_jsonl_line, AutoYawRecenterConfig, BackendConfig, BackendTelemetry,
+    parse_tracker_jsonl_line, AtomicPose, AutoYawRecenterConfig, BackendConfig, BackendTelemetry,
     HeadTrackerBackend, TrackerCommand, TrackerConfig, TrackerEvent, TrackerHandle,
     TrackerProcessor, TrackerSnapshot,
 };

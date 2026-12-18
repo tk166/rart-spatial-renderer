@@ -14,6 +14,7 @@
 //!    **音频回调线程绝不接触任何锁**，仅从 `rart_core::runtime::PoseConsumer` 无锁 SPSC 消费 `PoseStamp`。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,7 +30,82 @@ use rart_core::pose::RxStats;
 use rart_core::runtime::PoseStamp;
 use serde::{Deserialize, Serialize};
 
-use crate::calibration::{CalibrationProfile, CalibrationStatus, LiveBiasTracker, StationaryCalibrator};
+use crate::calibration::{
+    CalibrationProfile, CalibrationStatus, LiveBiasTracker, PitchAxisCalibrationStatus,
+    PitchAxisCalibrator, StationaryCalibrator,
+};
+
+/// 零互斥锁的原子最新位姿槽（单写多读 seqlock，供 GUI 3D 相机 60–120 Hz 无阻塞读取）。
+pub struct AtomicPose {
+    seq: AtomicU64,
+    t_us: AtomicU64,
+    w: AtomicU64,
+    x: AtomicU64,
+    y: AtomicU64,
+    z: AtomicU64,
+}
+
+impl AtomicPose {
+    pub fn new(initial: PoseStamp) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            t_us: AtomicU64::new(initial.t_us),
+            w: AtomicU64::new(initial.q.w.to_bits()),
+            x: AtomicU64::new(initial.q.x.to_bits()),
+            y: AtomicU64::new(initial.q.y.to_bits()),
+            z: AtomicU64::new(initial.q.z.to_bits()),
+        }
+    }
+
+    /// 单写者原子发布最新位姿（保证读端绝不会读到撕裂四元数）。
+    #[inline]
+    pub fn store(&self, stamp: PoseStamp) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.t_us.store(stamp.t_us, Ordering::Relaxed);
+        self.w.store(stamp.q.w.to_bits(), Ordering::Relaxed);
+        self.x.store(stamp.q.x.to_bits(), Ordering::Relaxed);
+        self.y.store(stamp.q.y.to_bits(), Ordering::Relaxed);
+        self.z.store(stamp.q.z.to_bits(), Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// 多读者无锁读取一致的最新 `PoseStamp`。
+    #[inline]
+    pub fn load(&self) -> PoseStamp {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let t_us = self.t_us.load(Ordering::Relaxed);
+            let w = f64::from_bits(self.w.load(Ordering::Relaxed));
+            let x = f64::from_bits(self.x.load(Ordering::Relaxed));
+            let y = f64::from_bits(self.y.load(Ordering::Relaxed));
+            let z = f64::from_bits(self.z.load(Ordering::Relaxed));
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return PoseStamp {
+                    t_us,
+                    q: Quat { w, x, y, z },
+                };
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Default for AtomicPose {
+    fn default() -> Self {
+        Self::new(PoseStamp {
+            t_us: 0,
+            q: Quat::IDENTITY,
+        })
+    }
+}
 
 /// 可选：Apple/AOSP 风格平视慢速水平零位自校准配置（`PLAN24 §15.3 Open-3`）。
 ///
@@ -276,10 +352,22 @@ pub enum TrackerCommand {
     SetAutoRecenter { enabled: bool },
     /// 将当前标定档案保存到磁盘 JSON。
     SaveCalibration { path: PathBuf },
+    /// 启动两步标定之步骤 2：采集“先向前低头约 30° 再抬头”拟合完整三维安装外参。
+    StartPitchAxisCalibration,
+    /// 结束点头轴系采集并求解写回 `CalibrationProfile`（同步重置融合零位）。
+    FinishPitchAxisCalibration,
+    /// 取消进行中的点头轴系采集。
+    CancelPitchAxisCalibration,
+    /// 运行期更新世界系参考偏航角（度，例如玩家按 F 坐到朝向不同方向的新座位时）。
+    SetReferenceYawDeg { yaw_deg: f64 },
 }
 
 fn default_cal_duration() -> f64 {
     2.5
+}
+
+fn default_quat_wxyz() -> [f64; 4] {
+    [1.0, 0.0, 0.0, 0.0]
 }
 
 /// 面向未来 GUI 实时展示的头追状态快照（可序列化 JSON）。
@@ -288,6 +376,15 @@ pub struct TrackerSnapshot {
     pub mode: String,
     pub degrade_reason: Option<String>,
     pub ypr_deg: [f64; 3],
+    /// 当前输出单位四元数 `[w, x, y, z]`（RART 右手 Z-up 世界系），供 3D 相机/头模直用无万向锁。
+    #[serde(default = "default_quat_wxyz")]
+    pub quat_wxyz: [f64; 4],
+    /// 最近一帧未扣偏传感器加速度（g，供 GUI 标定向导与遥测绘图）。
+    #[serde(default)]
+    pub raw_accel_g: [f64; 3],
+    /// 最近一帧未扣偏传感器角速度（dps，供 GUI 标定向导与遥测绘图）。
+    #[serde(default)]
+    pub raw_gyro_dps: [f64; 3],
     pub quality_flags: u8,
     pub poses_emitted: u64,
     pub recenter_count: u64,
@@ -295,6 +392,10 @@ pub struct TrackerSnapshot {
     pub recover_count: u32,
     pub calibration: CalibrationProfile,
     pub calibration_status: CalibrationStatus,
+    #[serde(default)]
+    pub pitch_axis_status: PitchAxisCalibrationStatus,
+    #[serde(default)]
+    pub reference_yaw_deg: f64,
     pub telemetry: BackendTelemetry,
     pub last_error: Option<String>,
 }
@@ -305,6 +406,9 @@ impl Default for TrackerSnapshot {
             mode: "STATIC".into(),
             degrade_reason: Some("no pose yet".into()),
             ypr_deg: [0.0; 3],
+            quat_wxyz: default_quat_wxyz(),
+            raw_accel_g: [0.0; 3],
+            raw_gyro_dps: [0.0; 3],
             quality_flags: 0,
             poses_emitted: 0,
             recenter_count: 0,
@@ -312,6 +416,8 @@ impl Default for TrackerSnapshot {
             recover_count: 0,
             calibration: CalibrationProfile::default(),
             calibration_status: CalibrationStatus::Idle,
+            pitch_axis_status: PitchAxisCalibrationStatus::Idle,
+            reference_yaw_deg: 0.0,
             telemetry: BackendTelemetry::default(),
             last_error: None,
         }
@@ -323,6 +429,7 @@ impl Default for TrackerSnapshot {
 pub struct TrackerHandle {
     cmd_tx: Sender<TrackerCommand>,
     snapshot: Arc<Mutex<TrackerSnapshot>>,
+    atomic_pose: Arc<AtomicPose>,
 }
 
 impl TrackerHandle {
@@ -347,12 +454,39 @@ impl TrackerHandle {
         })
     }
 
+    pub fn start_pitch_axis_calibration(&self) -> Result<(), String> {
+        self.send(TrackerCommand::StartPitchAxisCalibration)
+    }
+
+    pub fn finish_pitch_axis_calibration(&self) -> Result<(), String> {
+        self.send(TrackerCommand::FinishPitchAxisCalibration)
+    }
+
+    pub fn cancel_pitch_axis_calibration(&self) -> Result<(), String> {
+        self.send(TrackerCommand::CancelPitchAxisCalibration)
+    }
+
+    pub fn set_reference_yaw_deg(&self, yaw_deg: f64) -> Result<(), String> {
+        self.send(TrackerCommand::SetReferenceYawDeg { yaw_deg })
+    }
+
     pub fn set_mount_ypr(&self, ypr_deg: [f64; 3]) -> Result<(), String> {
         self.send(TrackerCommand::SetMountYpr { ypr_deg })
     }
 
     pub fn set_explicit_freeze(&self, frozen: bool) -> Result<(), String> {
         self.send(TrackerCommand::SetExplicitFreeze { frozen })
+    }
+
+    /// 零锁读取最新发布的头追位姿四元数（供 Bevy 3D 相机每帧读取）。
+    #[inline]
+    pub fn latest_pose(&self) -> PoseStamp {
+        self.atomic_pose.load()
+    }
+
+    /// 获取底层原子位姿槽句柄（方便注入 Bevy Resource 零开销共享）。
+    pub fn atomic_pose(&self) -> Arc<AtomicPose> {
+        Arc::clone(&self.atomic_pose)
     }
 
     pub fn snapshot(&self) -> TrackerSnapshot {
@@ -368,6 +502,8 @@ pub struct TrackerProcessor {
     cfg: TrackerConfig,
     calibration: CalibrationProfile,
     calibrator: StationaryCalibrator,
+    pitch_cal: Option<PitchAxisCalibrator>,
+    pitch_axis_status: PitchAxisCalibrationStatus,
     live_bias: LiveBiasTracker,
     fusion: Fusion,
     anchor: YawAnchor,
@@ -375,10 +511,13 @@ pub struct TrackerProcessor {
     pos: LeakyPosition,
     cmd_rx: Receiver<TrackerCommand>,
     snapshot: Arc<Mutex<TrackerSnapshot>>,
+    atomic_pose: Arc<AtomicPose>,
     start_t_s: Option<f64>,
     last_emit_us: Option<u64>,
     min_emit_interval_us: u64,
     last_fused_raw_q: Option<Quat>,
+    last_raw_accel_g: [f64; 3],
+    last_raw_gyro_dps: [f64; 3],
     last_temp_c: Option<f64>,
     last_t_s: f64,
     poses_emitted: u64,
@@ -396,7 +535,11 @@ impl TrackerProcessor {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let mut init_snap = TrackerSnapshot::default();
         init_snap.calibration = cfg.calibration.clone();
+        init_snap.reference_yaw_deg = cfg.reference_yaw_deg;
+        let q_init = Quat::from_ypr_deg(cfg.reference_yaw_deg, 0.0, 0.0);
+        init_snap.quat_wxyz = [q_init.w, q_init.x, q_init.y, q_init.z];
         let snapshot = Arc::new(Mutex::new(init_snap));
+        let atomic_pose = Arc::new(AtomicPose::new(PoseStamp { t_us: 0, q: q_init }));
 
         let fusion = Fusion::new(FusionConfig {
             accel_tilt_tau_s: cfg.accel_tilt_tau_s,
@@ -436,6 +579,8 @@ impl TrackerProcessor {
             cfg,
             calibration,
             calibrator,
+            pitch_cal: None,
+            pitch_axis_status: PitchAxisCalibrationStatus::Idle,
             live_bias,
             fusion,
             anchor,
@@ -443,10 +588,13 @@ impl TrackerProcessor {
             pos: LeakyPosition::new(TranslateConfig::default()),
             cmd_rx,
             snapshot: Arc::clone(&snapshot),
+            atomic_pose: Arc::clone(&atomic_pose),
             start_t_s: None,
             last_emit_us: None,
             min_emit_interval_us,
             last_fused_raw_q: None,
+            last_raw_accel_g: [0.0; 3],
+            last_raw_gyro_dps: [0.0; 3],
             last_temp_c: None,
             last_t_s: 0.0,
             poses_emitted: 0,
@@ -458,7 +606,11 @@ impl TrackerProcessor {
             start_recentered: false,
             level_hold_s: 0.0,
         };
-        let handle = TrackerHandle { cmd_tx, snapshot };
+        let handle = TrackerHandle {
+            cmd_tx,
+            snapshot,
+            atomic_pose,
+        };
         (proc, handle)
     }
 
@@ -516,6 +668,67 @@ impl TrackerProcessor {
                     self.last_error = None;
                 }
             }
+            TrackerCommand::StartPitchAxisCalibration => {
+                let z_ref = self
+                    .calibrator
+                    .mean_accel_g()
+                    .filter(|g| norm(*g) >= 0.5)
+                    .or_else(|| {
+                        if norm(self.last_raw_accel_g) >= 0.5 {
+                            Some(self.last_raw_accel_g)
+                        } else {
+                            None
+                        }
+                    });
+                match z_ref.ok_or_else(|| "请先完成静止零偏标定（或等待传感器首帧重力数据）".to_string())
+                    .and_then(|z| PitchAxisCalibrator::new(z, self.calibration.gyro_bias_dps))
+                {
+                    Ok(pc) => {
+                        self.pitch_cal = Some(pc);
+                        self.pitch_axis_status = PitchAxisCalibrationStatus::Collecting {
+                            progress_deg: 0.0,
+                            samples: 0,
+                        };
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.pitch_cal = None;
+                        self.last_error = Some(reason.clone());
+                        self.pitch_axis_status = PitchAxisCalibrationStatus::Rejected { reason };
+                    }
+                }
+            }
+            TrackerCommand::FinishPitchAxisCalibration => {
+                if let Some(pc) = self.pitch_cal.take() {
+                    match pc.finish(&mut self.calibration) {
+                        Ok(res) => {
+                            self.anchor.yaw_bias_dps = 0.0;
+                            self.fusion.q = Quat::IDENTITY;
+                            self.fusion.yaw_offset_deg = 0.0;
+                            self.start_recentered = true;
+                            self.pitch_axis_status = PitchAxisCalibrationStatus::Completed(res);
+                            self.last_error = None;
+                        }
+                        Err(reason) => {
+                            self.last_error = Some(reason.clone());
+                            self.pitch_axis_status = PitchAxisCalibrationStatus::Rejected { reason };
+                        }
+                    }
+                } else {
+                    let reason = "未处于点头轴系标定采集状态".to_string();
+                    self.last_error = Some(reason.clone());
+                    self.pitch_axis_status = PitchAxisCalibrationStatus::Rejected { reason };
+                }
+            }
+            TrackerCommand::CancelPitchAxisCalibration => {
+                self.pitch_cal = None;
+                self.pitch_axis_status = PitchAxisCalibrationStatus::Idle;
+            }
+            TrackerCommand::SetReferenceYawDeg { yaw_deg } => {
+                if yaw_deg.is_finite() {
+                    self.cfg.reference_yaw_deg = yaw_deg;
+                }
+            }
         }
         self.publish_snapshot();
     }
@@ -566,6 +779,8 @@ impl TrackerProcessor {
                 host_ns: _,
             } => {
                 self.last_fused_raw_q = None;
+                self.last_raw_accel_g = accel_g;
+                self.last_raw_gyro_dps = gyro_dps;
                 let t_s = head_us as f64 * 1e-6;
                 let t0 = *self.start_t_s.get_or_insert(t_s);
                 self.last_t_s = t_s;
@@ -575,6 +790,15 @@ impl TrackerProcessor {
                 } else {
                     1.0 / 1615.0
                 };
+
+                // 0) 若交互点头轴系标定正在进行，喂入未扣偏原始样本并同步进度
+                if let Some(pc) = self.pitch_cal.as_mut() {
+                    pc.feed(t_s, accel_g, gyro_dps);
+                    self.pitch_axis_status = PitchAxisCalibrationStatus::Collecting {
+                        progress_deg: pc.progress_deg(),
+                        samples: pc.total_samples(),
+                    };
+                }
 
                 // 1) 若交互静止校准正在进行，先喂未扣偏原始传感器数据
                 if self.calibrator.is_active() {
@@ -745,11 +969,13 @@ impl TrackerProcessor {
         }
         self.last_emit_us = Some(t_us);
         self.poses_emitted += 1;
+        let stamp = PoseStamp { t_us, q };
+        self.atomic_pose.store(stamp);
         // 每 ~20 帧（~50 ms @400 Hz）更新一次 GUI 快照，避免频繁加锁
         if self.poses_emitted % 20 == 0 || self.poses_emitted <= 2 {
             self.publish_snapshot();
         }
-        Some(PoseStamp { t_us, q })
+        Some(stamp)
     }
 
     pub fn publish_snapshot(&self) {
@@ -759,14 +985,19 @@ impl TrackerProcessor {
                 g.degrade_reason = mo.reason.map(|r| r.as_str().to_string());
                 let (y, p, r) = mo.q.to_ypr_deg();
                 g.ypr_deg = [y, p, r];
+                g.quat_wxyz = [mo.q.w, mo.q.x, mo.q.y, mo.q.z];
                 g.degrade_count = mo.degrade_count;
                 g.recover_count = mo.recover_count;
             }
+            g.raw_accel_g = self.last_raw_accel_g;
+            g.raw_gyro_dps = self.last_raw_gyro_dps;
             g.quality_flags = self.last_quality;
             g.poses_emitted = self.poses_emitted;
             g.recenter_count = self.recenter_count;
             g.calibration = self.calibration.clone();
             g.calibration_status = self.calibrator.status().clone();
+            g.pitch_axis_status = self.pitch_axis_status.clone();
+            g.reference_yaw_deg = self.cfg.reference_yaw_deg;
             g.telemetry = self.telemetry.clone();
             g.last_error = self.last_error.clone();
         }

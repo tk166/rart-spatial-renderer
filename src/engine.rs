@@ -341,8 +341,8 @@ pub struct MultiSourceEngine {
     sources: Vec<SpatialRenderer>,
     source_gains: Vec<f64>,
     shared_fdn: rart_core::render::late::FdnLate,
-    /// 当任意声源启用 `fem_modes` 时对共享 FDN 晚场施加与 `StreamEngine` 同阶的 `f_x` 高通（`REV-P1-4`）
-    shared_fdn_hp: Option<[rart_core::render::split::Biquad2; 2]>,
+    /// 当任意声源启用 `fem_modes` 时对共享 FDN 晚场施加与 `StreamEngine` 同阶的 `f_x` 高通（`Butter3`）
+    shared_fdn_hp: Option<[rart_core::render::split::Butter3; 2]>,
     diffuse_l: rart_core::hrtf::conv::Convolver,
     diffuse_r: rart_core::hrtf::conv::Convolver,
     diffuse_coherence: f64,
@@ -589,8 +589,8 @@ impl MultiSourceEngine {
         let shared_fdn_hp = shared_fx.map(|fx| {
             let fc = fx.clamp(20.0, fs * 0.45);
             [
-                rart_core::render::split::Biquad2::butterworth(fs, fc, true),
-                rart_core::render::split::Biquad2::butterworth(fs, fc, true),
+                rart_core::render::split::Butter3::new(fs, fc, true),
+                rart_core::render::split::Butter3::new(fs, fc, true),
             ]
         });
         let d_hrir = map_use.diffuse_hrir();
@@ -632,6 +632,11 @@ impl MultiSourceEngine {
 
     pub fn num_sources(&self) -> usize {
         self.sources.len()
+    }
+
+    /// 累计所有声源方向性 HRIR 刷新次数（供 `RealtimeStats` 遥测）。
+    pub fn ir_updates(&self) -> u64 {
+        self.sources.iter().map(|s| s.ir_updates).sum()
     }
 
     /// **严格零堆分配**渲染一块多声源信号（`inputs.len() == num_sources()`，每路长 `block`）。

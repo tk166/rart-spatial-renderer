@@ -12,14 +12,298 @@
 //! 确保 CI 与无声卡环境也能执行零分配与并发测试；OS 音频设备驱动放在 `#[cfg(feature = "realtime")]`
 //! 的 [`cpal_out`] 子模块中。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use rart_core::pose::math::Quat;
 use rart_core::runtime::{PoseConsumer, PoseStamp, PoseTracker};
 
-use crate::engine::BinauralEngine;
+use crate::engine::{BinauralEngine, MultiSourceEngine};
+
+/// 实时多声源热路径最大并发声源数（预分配缓冲上限，保证音频回调零堆分配）。
+pub const MAX_LIVE_SOURCES: usize = 16;
+
+/// 统一单声源 / 多声源实时音频引擎包装（供 [`RealtimeCallback`] 无缝热切换）。
+pub enum AudioEngine {
+    Single(BinauralEngine),
+    Multi(MultiSourceEngine),
+}
+
+impl AudioEngine {
+    pub fn fs(&self) -> f64 {
+        match self {
+            Self::Single(e) => e.fs,
+            Self::Multi(e) => e.fs,
+        }
+    }
+
+    pub fn block(&self) -> usize {
+        match self {
+            Self::Single(e) => e.block,
+            Self::Multi(e) => e.block,
+        }
+    }
+
+    pub fn num_sources(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multi(e) => e.num_sources(),
+        }
+    }
+
+    pub fn ir_updates(&self) -> u64 {
+        match self {
+            Self::Single(e) => e.renderer.ir_updates,
+            Self::Multi(e) => e.ir_updates(),
+        }
+    }
+
+    #[inline]
+    pub fn render_block_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        match self {
+            Self::Single(e) => {
+                debug_assert!(!inputs.is_empty());
+                e.render_block_into(inputs[0], q, out_l, out_r);
+            }
+            Self::Multi(e) => {
+                e.render_block_into(inputs, q, out_l, out_r);
+            }
+        }
+    }
+}
+
+/// 后台线程提交至音频回调线程的无锁热切换载荷（含新引擎与可选新音轨）。
+pub struct HotSwapPayload {
+    pub engine: AudioEngine,
+    /// `None` 表示沿用当前正在播放的音轨与游标（典型场景：听者漫游/落座或拖动声源）；
+    /// `Some(tracks)` 表示连同音轨一并无缝淡变替换。
+    pub tracks: Option<Vec<Vec<f32>>>,
+    /// 可选交叉淡变时长（秒，默认 `0.030` s = 30 ms 等功率 cos/sin 交叉淡变）。
+    pub crossfade_s: f64,
+}
+
+impl HotSwapPayload {
+    pub fn engine_only(engine: AudioEngine) -> Self {
+        Self {
+            engine,
+            tracks: None,
+            crossfade_s: 0.030,
+        }
+    }
+
+    pub fn with_tracks(engine: AudioEngine, tracks: Vec<Vec<f32>>) -> Self {
+        Self {
+            engine,
+            tracks: Some(tracks),
+            crossfade_s: 0.030,
+        }
+    }
+}
+
+struct EngineSwapInner {
+    incoming: AtomicPtr<HotSwapPayload>,
+    garbage: AtomicPtr<HotSwapPayload>,
+}
+
+impl Drop for EngineSwapInner {
+    fn drop(&mut self) {
+        let p_in = *self.incoming.get_mut();
+        if !p_in.is_null() {
+            unsafe { drop(Box::from_raw(p_in)) };
+        }
+        let p_gb = *self.garbage.get_mut();
+        if !p_gb.is_null() {
+            unsafe { drop(Box::from_raw(p_gb)) };
+        }
+    }
+}
+
+/// 后台场景重建线程侧句柄（推入最新引擎、回收并释放旧引擎）。
+pub struct EngineSwapTx {
+    inner: Arc<EngineSwapInner>,
+}
+
+/// 音频回调线程独占句柄（全程无锁、零堆分配、零 `drop`）。
+pub struct EngineSwapRx {
+    inner: Arc<EngineSwapInner>,
+}
+
+/// 构造无锁双槽引擎热切换通道（SPSC `incoming` + SPSC `garbage`）。
+pub fn engine_swap_channel() -> (EngineSwapTx, EngineSwapRx) {
+    let inner = Arc::new(EngineSwapInner {
+        incoming: AtomicPtr::new(null_mut()),
+        garbage: AtomicPtr::new(null_mut()),
+    });
+    (
+        EngineSwapTx {
+            inner: Arc::clone(&inner),
+        },
+        EngineSwapRx { inner },
+    )
+}
+
+impl EngineSwapTx {
+    /// 投递最新引擎载荷；若上一份尚未被音频线程取走，在调用者线程立即安全释放（自动合并高频拖动）。
+    pub fn publish(&self, payload: Box<HotSwapPayload>) {
+        self.reclaim_garbage();
+        let ptr = Box::into_raw(payload);
+        let stale = self.inner.incoming.swap(ptr, Ordering::AcqRel);
+        if !stale.is_null() {
+            unsafe { drop(Box::from_raw(stale)) };
+        }
+    }
+
+    /// 在非音频线程回收音频回调归还的旧引擎与旧音轨（返回本次是否回收了对象）。
+    pub fn reclaim_garbage(&self) -> bool {
+        let ptr = self.inner.garbage.swap(null_mut(), Ordering::AcqRel);
+        if !ptr.is_null() {
+            unsafe { drop(Box::from_raw(ptr)) };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 查询音频线程是否已取走最新载荷。
+    pub fn has_pending(&self) -> bool {
+        !self.inner.incoming.load(Ordering::Acquire).is_null()
+    }
+}
+
+impl EngineSwapRx {
+    /// 仅当垃圾回收槽为空时才允许开始下一次热切换，确保本次淡变结束时必能无锁归还旧引擎。
+    #[inline]
+    pub fn can_recycle(&self) -> bool {
+        self.inner.garbage.load(Ordering::Acquire).is_null()
+    }
+
+    /// 非阻塞尝试取出最新引擎载荷（不分配、不加锁）。
+    #[inline]
+    pub fn try_take(&self) -> Option<Box<HotSwapPayload>> {
+        if !self.can_recycle() {
+            return None;
+        }
+        let ptr = self.inner.incoming.swap(null_mut(), Ordering::AcqRel);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { Box::from_raw(ptr) })
+        }
+    }
+
+    /// 将淡变结束的旧引擎载荷移交回后台线程释放（音频线程绝不执行 `drop`）。
+    #[inline]
+    pub fn recycle(&self, old: Box<HotSwapPayload>) {
+        let ptr = Box::into_raw(old);
+        let prev = self.inner.garbage.swap(ptr, Ordering::AcqRel);
+        // 由 `can_recycle()` 前置保证 `prev` 必为空；此处仅作 debug 断言，绝不在音频线程 drop。
+        debug_assert!(prev.is_null());
+    }
+}
+
+/// 跨线程无锁实时播放控制面（GUI/CLI 任意线程写，音频回调线程零锁读）。
+pub struct RealtimeControls {
+    playing: AtomicBool,
+    looping: AtomicBool,
+    master_gain_bits: AtomicU32,
+    seek_sample: AtomicI64,
+    source_gains_bits: [AtomicU32; MAX_LIVE_SOURCES],
+    source_muted: [AtomicBool; MAX_LIVE_SOURCES],
+}
+
+impl RealtimeControls {
+    pub fn new(gain: f32, looping: bool) -> Arc<Self> {
+        Arc::new(Self {
+            playing: AtomicBool::new(true),
+            looping: AtomicBool::new(looping),
+            master_gain_bits: AtomicU32::new(gain.max(0.0).to_bits()),
+            seek_sample: AtomicI64::new(-1),
+            source_gains_bits: std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
+            source_muted: std::array::from_fn(|_| AtomicBool::new(false)),
+        })
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        self.playing.store(playing, Ordering::Release);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire)
+    }
+
+    pub fn set_looping(&self, looping: bool) {
+        self.looping.store(looping, Ordering::Release);
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping.load(Ordering::Acquire)
+    }
+
+    pub fn set_master_gain_linear(&self, gain: f32) {
+        if gain.is_finite() {
+            self.master_gain_bits
+                .store(gain.clamp(0.0, 16.0).to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn set_master_gain_db(&self, gain_db: f32) {
+        if gain_db.is_finite() {
+            let lin = 10.0f32.powf(gain_db.clamp(-96.0, 24.0) / 20.0);
+            self.set_master_gain_linear(lin);
+        }
+    }
+
+    pub fn master_gain_linear(&self) -> f32 {
+        f32::from_bits(self.master_gain_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_source_gain_db(&self, src_idx: usize, gain_db: f32) {
+        if src_idx < MAX_LIVE_SOURCES && gain_db.is_finite() {
+            let lin = 10.0f32.powf(gain_db.clamp(-96.0, 24.0) / 20.0);
+            self.source_gains_bits[src_idx].store(lin.to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn set_source_mute(&self, src_idx: usize, muted: bool) {
+        if src_idx < MAX_LIVE_SOURCES {
+            self.source_muted[src_idx].store(muted, Ordering::Release);
+        }
+    }
+
+    pub fn source_gain_linear(&self, src_idx: usize) -> f32 {
+        if src_idx >= MAX_LIVE_SOURCES {
+            return 0.0;
+        }
+        if self.source_muted[src_idx].load(Ordering::Relaxed) {
+            0.0
+        } else {
+            f32::from_bits(self.source_gains_bits[src_idx].load(Ordering::Relaxed))
+        }
+    }
+
+    pub fn request_seek_sample(&self, sample_idx: usize) {
+        let v = (sample_idx as u64).min(i64::MAX as u64) as i64;
+        self.seek_sample.store(v, Ordering::Release);
+    }
+
+    #[inline]
+    fn take_seek_sample(&self) -> Option<usize> {
+        let v = self.seek_sample.swap(-1, Ordering::AcqRel);
+        if v >= 0 {
+            Some(v as usize)
+        } else {
+            None
+        }
+    }
+}
 
 /// 实时播放配置。
 #[derive(Debug, Clone)]
@@ -63,6 +347,8 @@ pub struct RealtimeStats {
     /// 峰值振幅的 `f32::to_bits()`（非负浮点数按位序单调递增，可用 `fetch_max`）。
     pub peak_bits: AtomicU32,
     pub finished: AtomicBool,
+    /// 已完成的无锁引擎热切换次数（每次 30 ms 交叉淡变收尾递增）。
+    pub swaps_completed: AtomicU64,
 }
 
 impl RealtimeStats {
@@ -173,20 +459,32 @@ impl PoseClockSync {
 
 /// 实时音频回调状态机（音频线程独占，构造后全程零分配、零锁）。
 pub struct RealtimeCallback {
-    engine: BinauralEngine,
+    engine: AudioEngine,
+    fading_out: Option<Box<HotSwapPayload>>,
+    xfade_pos: usize,
+    xfade_len: usize,
+    swap_rx: Option<EngineSwapRx>,
+    controls: Arc<RealtimeControls>,
     pose_rx: PoseConsumer,
     tracker: PoseTracker,
     clock_sync: PoseClockSync,
-    source_pcm: Vec<f32>,
+    tracks: Vec<Vec<f32>>,
     read_pos: usize,
-    looping: bool,
+    tail_drain_samples: usize,
     tail_remaining: usize,
-    gain: f32,
+    current_gain: f32,
+    current_play_gain: f32,
+    current_src_gains: [f32; MAX_LIVE_SOURCES],
     fs: f64,
     block: usize,
     samples_rendered: u64,
-    /// 预分配块输入缓冲（len = block）。
-    in_buf: Vec<f32>,
+    /// 预分配多路声源块输入缓冲（`MAX_LIVE_SOURCES × block`）。
+    in_bufs: Vec<Vec<f32>>,
+    /// 淡出引擎在音轨同步替换时使用的预分配输入缓冲。
+    old_in_bufs: Vec<Vec<f32>>,
+    /// 淡出引擎渲染临时缓冲（len = block）。
+    xfade_l: Vec<f32>,
+    xfade_r: Vec<f32>,
     /// 预分配双耳块输出 FIFO（len = block），适配任意宿主回调帧长。
     fifo_l: Vec<f32>,
     fifo_r: Vec<f32>,
@@ -196,7 +494,7 @@ pub struct RealtimeCallback {
 }
 
 impl RealtimeCallback {
-    /// 构造回调状态机（在音频线程启动前调用，一次性完成所有缓冲分配）。
+    /// 构造单声源回调状态机（兼容既有 CLI 与单测，一次性完成所有缓冲分配）。
     pub fn new(
         engine: BinauralEngine,
         pose_rx: PoseConsumer,
@@ -204,12 +502,35 @@ impl RealtimeCallback {
         cfg: RealtimeConfig,
         stats: Arc<RealtimeStats>,
     ) -> Self {
-        let block = engine.block;
-        let fs = engine.fs;
-        let tail_remaining = if cfg.looping {
+        let controls = RealtimeControls::new(cfg.gain, cfg.looping);
+        Self::new_live(
+            AudioEngine::Single(engine),
+            pose_rx,
+            vec![source_pcm],
+            cfg,
+            stats,
+            controls,
+            None,
+        )
+    }
+
+    /// 构造支持多声源、无锁原子控制面与 30 ms 等功率热切换的完整实时回调状态机。
+    pub fn new_live(
+        engine: AudioEngine,
+        pose_rx: PoseConsumer,
+        tracks: Vec<Vec<f32>>,
+        cfg: RealtimeConfig,
+        stats: Arc<RealtimeStats>,
+        controls: Arc<RealtimeControls>,
+        swap_rx: Option<EngineSwapRx>,
+    ) -> Self {
+        let block = engine.block();
+        let fs = engine.fs();
+        let tail_drain_samples = (cfg.tail_drain_s.max(0.0) * fs).round() as usize;
+        let tail_remaining = if controls.is_looping() {
             0
         } else {
-            (cfg.tail_drain_s.max(0.0) * fs).round() as usize
+            tail_drain_samples
         };
         let tracker = PoseTracker::new(
             4096,
@@ -217,20 +538,33 @@ impl RealtimeCallback {
             cfg.max_turn_dps,
             cfg.initial_pose,
         );
+        let init_gain = controls.master_gain_linear();
+        let init_play = if controls.is_playing() { 1.0 } else { 0.0 };
+        let init_src_gains = std::array::from_fn(|i| controls.source_gain_linear(i));
         Self {
             engine,
+            fading_out: None,
+            xfade_pos: 0,
+            xfade_len: 0,
+            swap_rx,
+            controls,
             pose_rx,
             tracker,
             clock_sync: PoseClockSync::new(),
-            source_pcm,
+            tracks,
             read_pos: 0,
-            looping: cfg.looping,
+            tail_drain_samples,
             tail_remaining,
-            gain: cfg.gain,
+            current_gain: init_gain,
+            current_play_gain: init_play,
+            current_src_gains: init_src_gains,
             fs,
             block,
             samples_rendered: 0,
-            in_buf: vec![0.0; block],
+            in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
+            old_in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
+            xfade_l: vec![0.0; block],
+            xfade_r: vec![0.0; block],
             fifo_l: vec![0.0; block],
             fifo_r: vec![0.0; block],
             fifo_read: 0,
@@ -285,6 +619,10 @@ impl RealtimeCallback {
             }
         }
 
+        let target_gain = self.controls.master_gain_linear();
+        let target_play = if self.controls.is_playing() { 1.0f32 } else { 0.0f32 };
+        let ramp_step = 1.0 / (0.005 * self.fs as f32).max(1.0); // 5 ms 无咔哒平滑斜坡
+
         let mut written = 0usize;
         let mut local_peak = 0.0f32;
         let mut local_clipped = 0u64;
@@ -298,8 +636,11 @@ impl RealtimeCallback {
 
             if channels == 2 {
                 for i in 0..take {
-                    let sl = self.fifo_l[self.fifo_read + i] * self.gain;
-                    let sr = self.fifo_r[self.fifo_read + i] * self.gain;
+                    self.current_gain = approach(self.current_gain, target_gain, ramp_step * target_gain.max(1.0));
+                    self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
+                    let g = self.current_gain * self.current_play_gain;
+                    let sl = self.fifo_l[self.fifo_read + i] * g;
+                    let sr = self.fifo_r[self.fifo_read + i] * g;
                     local_peak = local_peak.max(sl.abs()).max(sr.abs());
                     let cl = clamp_sample(sl, &mut local_clipped);
                     let cr = clamp_sample(sr, &mut local_clipped);
@@ -309,14 +650,20 @@ impl RealtimeCallback {
                 }
             } else if channels == 1 {
                 for i in 0..take {
-                    let s = 0.5 * (self.fifo_l[self.fifo_read + i] + self.fifo_r[self.fifo_read + i]) * self.gain;
+                    self.current_gain = approach(self.current_gain, target_gain, ramp_step * target_gain.max(1.0));
+                    self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
+                    let g = self.current_gain * self.current_play_gain;
+                    let s = 0.5 * (self.fifo_l[self.fifo_read + i] + self.fifo_r[self.fifo_read + i]) * g;
                     local_peak = local_peak.max(s.abs());
                     out[written + i] = clamp_sample(s, &mut local_clipped);
                 }
             } else {
                 for i in 0..take {
-                    let sl = self.fifo_l[self.fifo_read + i] * self.gain;
-                    let sr = self.fifo_r[self.fifo_read + i] * self.gain;
+                    self.current_gain = approach(self.current_gain, target_gain, ramp_step * target_gain.max(1.0));
+                    self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
+                    let g = self.current_gain * self.current_play_gain;
+                    let sl = self.fifo_l[self.fifo_read + i] * g;
+                    let sr = self.fifo_r[self.fifo_read + i] * g;
                     local_peak = local_peak.max(sl.abs()).max(sr.abs());
                     let base = (written + i) * channels;
                     out[base] = clamp_sample(sl, &mut local_clipped);
@@ -340,60 +687,267 @@ impl RealtimeCallback {
         self.stats.max_callback_us.fetch_max(elapsed_us, Ordering::Relaxed);
     }
 
+    /// 块边界检查并启动无锁引擎热切换（音频线程不分配、不释放旧引擎）。
+    fn poll_engine_swap(&mut self) {
+        if self.fading_out.is_some() {
+            return;
+        }
+        let Some(rx) = self.swap_rx.as_ref() else {
+            return;
+        };
+        let Some(mut incoming) = rx.try_take() else {
+            return;
+        };
+        let compatible = (incoming.engine.fs() - self.fs).abs() < 0.5
+            && incoming.engine.block() == self.block
+            && incoming.engine.num_sources() >= 1
+            && incoming.engine.num_sources() <= MAX_LIVE_SOURCES;
+        if !compatible {
+            rx.recycle(incoming);
+            return;
+        }
+
+        // 将现有引擎换入 `incoming`（变为淡出槽），新引擎原地成为 `self.engine`，零堆分配
+        std::mem::swap(&mut self.engine, &mut incoming.engine);
+        if let Some(ref mut new_tracks) = incoming.tracks {
+            std::mem::swap(&mut self.tracks, new_tracks);
+        }
+        let xfade_samples = (incoming.crossfade_s.clamp(0.002, 0.25) * self.fs).round() as usize;
+        self.xfade_len = xfade_samples.max(self.block);
+        self.xfade_pos = 0;
+        self.fading_out = Some(incoming);
+    }
+
+    /// 按当前游标填充各路声源输入块（全程零堆分配）。
+    fn fill_track_buffers(
+        tracks: &[Vec<f32>],
+        n_sources: usize,
+        read_pos: usize,
+        looping: bool,
+        block: usize,
+        out_bufs: &mut [Vec<f32>],
+        src_gains: &mut [f32; MAX_LIVE_SOURCES],
+        controls: &RealtimeControls,
+        ramp_step: f32,
+    ) -> (usize, usize) {
+        let max_len = tracks.iter().map(|t| t.len()).max().unwrap_or(0);
+        let active_n = n_sources.min(MAX_LIVE_SOURCES);
+
+        for si in 0..active_n {
+            let target_sg = controls.source_gain_linear(si);
+            let buf = &mut out_bufs[si];
+            let track = tracks.get(si).map(|v| v.as_slice()).unwrap_or(&[]);
+            let tlen = track.len();
+            if tlen == 0 {
+                buf.fill(0.0);
+                src_gains[si] = approach(src_gains[si], target_sg, ramp_step * block as f32);
+                continue;
+            }
+            if looping {
+                let mut pos = read_pos % tlen;
+                for slot in buf.iter_mut() {
+                    src_gains[si] = approach(src_gains[si], target_sg, ramp_step);
+                    *slot = track[pos] * src_gains[si];
+                    pos += 1;
+                    if pos >= tlen {
+                        pos = 0;
+                    }
+                }
+            } else {
+                let mut pos = read_pos;
+                for slot in buf.iter_mut() {
+                    src_gains[si] = approach(src_gains[si], target_sg, ramp_step);
+                    if pos < tlen {
+                        *slot = track[pos] * src_gains[si];
+                        pos += 1;
+                    } else {
+                        *slot = 0.0;
+                    }
+                }
+            }
+        }
+
+        if max_len == 0 {
+            return (0, block);
+        }
+        if looping {
+            ((read_pos + block) % max_len, 0)
+        } else {
+            let end = read_pos.saturating_add(block);
+            let zeros = end.saturating_sub(max_len).min(block);
+            (end.min(max_len), zeros)
+        }
+    }
+
     /// 渲染下一个固定块长的双耳音频（全程零堆分配）。
     fn render_next_block(&mut self) {
-        let len = self.source_pcm.len();
-        if len == 0 {
-            self.in_buf.fill(0.0);
-            if !self.looping {
-                self.stats.finished.store(true, Ordering::Release);
+        self.poll_engine_swap();
+
+        let looping = self.controls.is_looping();
+        if let Some(seek_pos) = self.controls.take_seek_sample() {
+            let max_len = self.tracks.iter().map(|t| t.len()).max().unwrap_or(0);
+            self.read_pos = if max_len == 0 {
+                0
+            } else if looping {
+                seek_pos % max_len
+            } else {
+                seek_pos.min(max_len)
+            };
+            self.tail_remaining = if looping { 0 } else { self.tail_drain_samples };
+            self.stats.finished.store(false, Ordering::Release);
+        }
+
+        let playing = self.controls.is_playing();
+        let ramp_step = 1.0 / (0.005 * self.fs as f32).max(1.0);
+        let n_src = self.engine.num_sources().min(MAX_LIVE_SOURCES);
+
+        let prev_read_pos = self.read_pos;
+        if playing || self.current_play_gain > 0.0 {
+            let (next_pos, zeros) = Self::fill_track_buffers(
+                &self.tracks,
+                n_src,
+                self.read_pos,
+                looping,
+                self.block,
+                &mut self.in_bufs,
+                &mut self.current_src_gains,
+                &self.controls,
+                ramp_step,
+            );
+            if playing {
+                self.read_pos = next_pos;
             }
-        } else if self.looping {
-            for slot in &mut self.in_buf {
-                *slot = self.source_pcm[self.read_pos];
-                self.read_pos += 1;
-                if self.read_pos >= len {
-                    self.read_pos = 0;
-                }
-            }
-        } else {
-            let mut zeros = 0usize;
-            for slot in &mut self.in_buf {
-                if self.read_pos < len {
-                    *slot = self.source_pcm[self.read_pos];
-                    self.read_pos += 1;
-                } else {
-                    *slot = 0.0;
-                    zeros += 1;
-                }
-            }
-            if zeros > 0 {
-                if self.tail_remaining <= zeros {
+            if !looping && zeros > 0 {
+                if self.tracks.iter().all(|t| t.is_empty()) {
+                    self.stats.finished.store(true, Ordering::Release);
+                } else if self.tail_remaining <= zeros {
                     self.tail_remaining = 0;
                     self.stats.finished.store(true, Ordering::Release);
                 } else {
                     self.tail_remaining -= zeros;
                 }
             }
+        } else {
+            for si in 0..n_src {
+                self.in_bufs[si].fill(0.0);
+            }
         }
 
         let audio_now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
         let pose_now_us = self.clock_sync.map_audio_to_pose_us(audio_now_us);
         let q = self.tracker.sample_at(pose_now_us);
-        self.engine.render_block_into(&self.in_buf, q, &mut self.fifo_l, &mut self.fifo_r);
+
+        let mut slice_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
+        for i in 0..n_src {
+            slice_refs[i] = &self.in_bufs[i];
+        }
+        self.engine
+            .render_block_into(&slice_refs[..n_src], q, &mut self.fifo_l, &mut self.fifo_r);
+
+        // 若正处于无锁引擎热切换的 30 ms 等功率交叉淡变窗口内，并行渲染旧引擎并 cos/sin 混合
+        let mut finish_swap = false;
+        if let Some(old_payload) = self.fading_out.as_mut() {
+            let old_n = old_payload.engine.num_sources().min(MAX_LIVE_SOURCES);
+            let mut old_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
+            if let Some(ref old_tracks) = old_payload.tracks {
+                let mut tmp_gains = self.current_src_gains;
+                Self::fill_track_buffers(
+                    old_tracks,
+                    old_n,
+                    prev_read_pos,
+                    looping,
+                    self.block,
+                    &mut self.old_in_bufs,
+                    &mut tmp_gains,
+                    &self.controls,
+                    ramp_step,
+                );
+                for i in 0..old_n {
+                    old_refs[i] = &self.old_in_bufs[i];
+                }
+            } else {
+                // 若旧引擎声源数大于当前 `n_src`，补填超出部分的静默或轨道缓冲
+                if old_n > n_src {
+                    let mut tmp_gains = self.current_src_gains;
+                    Self::fill_track_buffers(
+                        &self.tracks,
+                        old_n,
+                        prev_read_pos,
+                        looping,
+                        self.block,
+                        &mut self.old_in_bufs,
+                        &mut tmp_gains,
+                        &self.controls,
+                        ramp_step,
+                    );
+                    for i in 0..old_n {
+                        old_refs[i] = &self.old_in_bufs[i];
+                    }
+                } else {
+                    for i in 0..old_n {
+                        old_refs[i] = &self.in_bufs[i];
+                    }
+                }
+            }
+            old_payload.engine.render_block_into(
+                &old_refs[..old_n],
+                q,
+                &mut self.xfade_l,
+                &mut self.xfade_r,
+            );
+            let xlen = self.xfade_len.max(1) as f32;
+            for k in 0..self.block {
+                let t = ((self.xfade_pos + k) as f32 / xlen).clamp(0.0, 1.0);
+                let ang = t * std::f32::consts::FRAC_PI_2;
+                let g_old = ang.cos();
+                let g_new = ang.sin();
+                self.fifo_l[k] = g_old * self.xfade_l[k] + g_new * self.fifo_l[k];
+                self.fifo_r[k] = g_old * self.xfade_r[k] + g_new * self.fifo_r[k];
+            }
+            self.xfade_pos += self.block;
+            if self.xfade_pos >= self.xfade_len {
+                finish_swap = true;
+            }
+        }
+        if finish_swap {
+            if let Some(old_box) = self.fading_out.take() {
+                if let Some(rx) = self.swap_rx.as_ref() {
+                    rx.recycle(old_box);
+                }
+                self.stats.swaps_completed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         self.fifo_read = 0;
         self.fifo_len = self.block;
         self.samples_rendered += self.block as u64;
         self.stats.blocks_rendered.fetch_add(1, Ordering::Relaxed);
-        self.stats.ir_updates.store(self.engine.renderer.ir_updates, Ordering::Relaxed);
+        self.stats
+            .ir_updates
+            .store(self.engine.ir_updates(), Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> &Arc<RealtimeStats> {
         &self.stats
     }
 
+    pub fn controls(&self) -> &Arc<RealtimeControls> {
+        &self.controls
+    }
+
     pub fn current_pose(&self) -> Quat {
         self.tracker.current()
+    }
+}
+
+#[inline]
+fn approach(cur: f32, target: f32, step: f32) -> f32 {
+    if (cur - target).abs() <= step {
+        target
+    } else if cur < target {
+        cur + step
+    } else {
+        cur - step
     }
 }
 

@@ -217,6 +217,22 @@ pub struct PitchAxisResult {
     pub accel_sign_agreed: bool,
 }
 
+/// 交互式动态点头轴系标定状态（供 GUI 标定向导与快照序列化展示）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PitchAxisCalibrationStatus {
+    #[default]
+    Idle,
+    Collecting {
+        progress_deg: f64,
+        samples: usize,
+    },
+    Completed(PitchAxisResult),
+    Rejected {
+        reason: String,
+    },
+}
+
 /// 交互式“先低头再抬头”点头轴系标定器（配合 [`StationaryCalibrator`] 的 `+Z` 重力轴，
 /// 唯一解出任意贴装姿态 PCB 的完整三维安装外参 `mount_q`）。
 #[derive(Debug, Clone)]
@@ -371,6 +387,11 @@ impl PitchAxisCalibrator {
     /// 当前已检测到的点头角位移进度（度，供终端/GUI 实时反馈）。
     pub fn progress_deg(&self) -> f64 {
         self.first_stroke_angle_deg.max(self.total_path_deg * 0.5)
+    }
+
+    /// 已喂入点头轴系标定器的总样本帧数。
+    pub fn total_samples(&self) -> usize {
+        self.total_samples
     }
 
     /// 结束采集并求解完整 3D 安装外参 `mount_q`，写入 `profile`。
