@@ -514,7 +514,17 @@ impl MultiSourceEngine {
         source_dsp: &[SourceDspSpec],
     ) -> Result<Self, String> {
         let cache = RoomAcousticsCache::new(bundle)?;
-        Self::new_with_cache_and_dsp(bundle, &cache, scene, map, fs, block, source_dirs, source_dsp)
+        Self::new_with_cache_dsp_and_pose(
+            bundle,
+            &cache,
+            scene,
+            map,
+            fs,
+            block,
+            source_dirs,
+            source_dsp,
+            Quat::IDENTITY,
+        )
     }
 
     /// 复用 [`RoomAcousticsCache`] 快速构建多声源引擎（供后台漫游热重建复用，跳过网格与平面组重建）。
@@ -527,7 +537,17 @@ impl MultiSourceEngine {
         block: usize,
         source_dirs: &[(&Directivity, [f64; 3])],
     ) -> Result<Self, String> {
-        Self::new_with_cache_and_dsp(bundle, cache, scene, map, fs, block, source_dirs, &[])
+        Self::new_with_cache_dsp_and_pose(
+            bundle,
+            cache,
+            scene,
+            map,
+            fs,
+            block,
+            source_dirs,
+            &[],
+            Quat::IDENTITY,
+        )
     }
 
     /// 复用 [`RoomAcousticsCache`] 快速构建多声源引擎（含逐路 Biquad 分频/PEQ/声程延迟链）。
@@ -541,6 +561,33 @@ impl MultiSourceEngine {
         block: usize,
         source_dirs: &[(&Directivity, [f64; 3])],
         source_dsp_specs: &[SourceDspSpec],
+    ) -> Result<Self, String> {
+        Self::new_with_cache_dsp_and_pose(
+            bundle,
+            cache,
+            scene,
+            map,
+            fs,
+            block,
+            source_dirs,
+            source_dsp_specs,
+            Quat::IDENTITY,
+        )
+    }
+
+    /// 复用 [`RoomAcousticsCache`] 快速构建多声源引擎，并按当前实时头姿 `initial_pose`
+    /// 在后台线程预先对齐全部路径 HRIR，消除音频线程 Block 0 集中 FFT 峰值尖刺。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cache_dsp_and_pose(
+        bundle: &Bundle,
+        cache: &RoomAcousticsCache,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+        source_dirs: &[(&Directivity, [f64; 3])],
+        source_dsp_specs: &[SourceDspSpec],
+        initial_pose: Quat,
     ) -> Result<Self, String> {
         scene.validate()?;
         if scene.sources.is_empty() {
@@ -704,7 +751,12 @@ impl MultiSourceEngine {
                 diffuse_coherence: 0.3,
                 modal_drive: rart_core::render::graph::ModalDrive::Pressure,
             };
-            sources.push(SpatialRenderer::new(&map_use, cfg, s_cfg));
+            sources.push(SpatialRenderer::new_with_initial_pose(
+                &map_use,
+                cfg,
+                s_cfg,
+                initial_pose,
+            ));
             diag.push(Diag {
                 n_early: early_out.len(),
                 n_groups: cache.groups.len(),
@@ -849,20 +901,23 @@ impl MultiSourceEngine {
         }
     }
 
-    /// **严格零堆分配**同房间状态移交：
-    /// - 移交常驻共享 FDN 延迟线、高通滤波器与扩散场卷积器，并以 `set_tail` 做 C⁰ 连续电平过渡；
-    /// - 移交各声源的常驻直达卷积器，并拷贝 6 带分频状态与早期反射历史环（预热新早反）。
-    ///
-    /// 返回 `true` 表示同房间兼容移交成功，调用方应进入三段式连续交叉淡化（直达+FDN 恒常 1.0，仅早反+模态淡化）。
-    pub fn carry_over_continuous_state_from(&mut self, prev: &mut MultiSourceEngine) -> bool {
+    /// 冻结或恢复全部声源的 HRIR 刷新（淡出旧引擎调用，消除淡出期无效 FFT 算力开销）。
+    #[inline]
+    pub fn set_freeze_hrir_updates(&mut self, freeze: bool) {
+        for s in &mut self.sources {
+            s.set_freeze_hrir_updates(freeze);
+        }
+    }
+
+    /// **严格零堆分配**同房间共享 FDN 移交（即使声源数或音轨变化，例如 2 路音箱 ↔ 4 路线阵切换，
+    /// 依然无缝移交常驻共享 FDN 延迟线与扩散场卷积器，避免切音箱时双跑两套 96 线 FDN 或截断混响尾）。
+    pub fn carry_over_shared_fdn_from(&mut self, prev: &mut MultiSourceEngine) -> bool {
         if self.room_id_hash != prev.room_id_hash
-            || self.sources.len() != prev.sources.len()
             || self.block != prev.block
             || (self.fs - prev.fs).abs() > 0.5
         {
             return false;
         }
-        // Layer 2：共享晚期 FDN 与扩散场卷积器无缝移交，绝不清零混响尾
         std::mem::swap(&mut self.shared_fdn, &mut prev.shared_fdn);
         self.shared_fdn.set_tail(&self.shared_tail);
         if self.shared_fdn_hp.is_some() && prev.shared_fdn_hp.is_some() {
@@ -870,13 +925,87 @@ impl MultiSourceEngine {
         }
         std::mem::swap(&mut self.diffuse_l, &mut prev.diffuse_l);
         std::mem::swap(&mut self.diffuse_r, &mut prev.diffuse_r);
+        prev.set_freeze_hrir_updates(true);
+        true
+    }
 
-        // Layer 1 + Layer 3：各声源移交直达卷积器、DSP 滤波/延迟状态，并预热 6 带分频器与历史环
+    /// **严格零堆分配**同房间完整连续态移交（同声源数漫游：移交共享 FDN + 常驻直达卷积器 + DSP 滤波状态）。
+    pub fn carry_over_continuous_state_from(&mut self, prev: &mut MultiSourceEngine) -> bool {
+        if self.sources.len() != prev.sources.len() || !self.carry_over_shared_fdn_from(prev) {
+            return false;
+        }
         for si in 0..self.sources.len() {
             self.source_dsp[si].carry_over_state_from(&prev.source_dsp[si]);
             self.sources[si].carry_over_from(&mut prev.sources[si]);
         }
         true
+    }
+
+    /// **严格零堆分配**分离渲染「共享 FDN 晚场」与「全部声源直达+早反+模态」（供跨声源数/换音箱平滑热切换，
+    /// 避免淡出旧引擎重复运行 96 线 FDN 与扩散场卷积）。
+    pub fn render_sources_and_shared_fdn_split_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        fdn_l: &mut [f32],
+        fdn_r: &mut [f32],
+        src_out_l: &mut [f32],
+        src_out_r: &mut [f32],
+    ) {
+        let n = self.block;
+        assert_eq!(inputs.len(), self.sources.len(), "输入路数必须等于声源数");
+        fdn_l.fill(0.0);
+        fdn_r.fill(0.0);
+        src_out_l.fill(0.0);
+        src_out_r.fill(0.0);
+        self.late_mix.fill(0.0);
+
+        for (si, x) in inputs.iter().enumerate() {
+            let sig: &[f32] = if self.source_dsp[si].is_bypass() {
+                x
+            } else {
+                self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
+                &self.dsp_buf
+            };
+            self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+            let g = self.source_gains[si];
+            for k in 0..n {
+                src_out_l[k] += self.src_l[k];
+                src_out_r[k] += self.src_r[k];
+                let v = sig[k];
+                if v.is_finite() {
+                    self.late_mix[k] += g * v as f64;
+                }
+            }
+        }
+        self.render_shared_late_add_into(fdn_l, fdn_r);
+    }
+
+    /// **严格零堆分配**仅渲染各声源直达+早反+模态，跳过已移交给新引擎的共享 FDN（淡出旧引擎专用）。
+    pub fn render_sources_only_without_fdn_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        let n = self.block;
+        assert_eq!(inputs.len(), self.sources.len(), "输入路数必须等于声源数");
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        for (si, x) in inputs.iter().enumerate() {
+            let sig: &[f32] = if self.source_dsp[si].is_bypass() {
+                x
+            } else {
+                self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
+                &self.dsp_buf
+            };
+            self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+            for k in 0..n {
+                out_l[k] += self.src_l[k];
+                out_r[k] += self.src_r[k];
+            }
+        }
     }
 
     /// **严格零堆分配**分离渲染一块（供三段式连续热切换的新引擎使用）：

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use rart_core::bundle::Bundle;
 use rart_core::hrtf::Map;
+use rart_core::pose::math::Quat;
 use rart_core::render::directivity::Directivity;
 use rart_core::render::split::SourceDspSpec;
 
@@ -25,6 +26,7 @@ use crate::realtime::{
     resample_mono, AudioEngine, EngineSwapTx, HotSwapPayload, MAX_LIVE_SOURCES,
 };
 use crate::scene::Scene;
+use crate::tracker::AtomicPose;
 
 /// 单路单声道音频轨（带原始采样率，后台自动重采样至引擎采样率）。
 #[derive(Debug, Clone)]
@@ -129,6 +131,33 @@ impl SceneRebuildWorker {
         block: usize,
         swap_tx: EngineSwapTx,
     ) -> Self {
+        Self::spawn_with_dsp_and_pose(
+            bundle,
+            hrtf_at_fs,
+            initial_scene,
+            initial_dirs,
+            initial_dsp,
+            fs,
+            block,
+            swap_tx,
+            None,
+        )
+    }
+
+    /// 启动带实时头姿预对齐的后台场景重建线程：每次重建新引擎时直接按 `atomic_pose` 预算 HRIR，
+    /// 彻底消除音频线程热切换 Block 0 集中 HRIR FFT 峰值尖刺。
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_dsp_and_pose(
+        bundle: Arc<Bundle>,
+        hrtf_at_fs: Arc<Map>,
+        initial_scene: Scene,
+        initial_dirs: Vec<(Directivity, [f64; 3])>,
+        initial_dsp: Vec<SourceDspSpec>,
+        fs: f64,
+        block: usize,
+        swap_tx: EngineSwapTx,
+        atomic_pose: Option<Arc<AtomicPose>>,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<SceneUpdateRequest>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
@@ -154,6 +183,7 @@ impl SceneRebuildWorker {
                 rebuilds_w,
                 last_rebuild_w,
                 last_err_w,
+                atomic_pose,
             );
         });
 
@@ -215,6 +245,7 @@ fn worker_loop(
     rebuilds_completed: Arc<AtomicU64>,
     last_rebuild_us: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
+    atomic_pose: Option<Arc<AtomicPose>>,
 ) {
     // 一次性预构建房间静态几何与平面组缓存，后续漫游听点重算提速 5–10×
     let room_cache = match RoomAcousticsCache::new(&bundle) {
@@ -286,9 +317,13 @@ fn worker_loop(
         let dir_refs: Vec<(&Directivity, [f64; 3])> =
             cur_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
+        let init_q = atomic_pose
+            .as_ref()
+            .map(|ap| ap.load().q)
+            .unwrap_or(Quat::IDENTITY);
         let t_rebuild = std::time::Instant::now();
         let build_res = if let Some(ref cache) = room_cache {
-            MultiSourceEngine::new_with_cache_and_dsp(
+            MultiSourceEngine::new_with_cache_dsp_and_pose(
                 &bundle,
                 cache,
                 &cur_scene,
@@ -297,6 +332,7 @@ fn worker_loop(
                 block,
                 &dir_refs,
                 &cur_dsp,
+                init_q,
             )
         } else {
             MultiSourceEngine::new_with_sources_and_dsp(
@@ -459,14 +495,17 @@ pub mod live {
             let dir_refs: Vec<(&Directivity, [f64; 3])> =
                 init_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
-            let engine = MultiSourceEngine::new_with_sources_and_dsp(
+            let init_cache = crate::engine::RoomAcousticsCache::new(&cfg.bundle)?;
+            let engine = MultiSourceEngine::new_with_cache_dsp_and_pose(
                 &cfg.bundle,
+                &init_cache,
                 &cfg.initial_scene,
                 &hrtf_at_fs,
                 engine_fs,
                 block,
                 &dir_refs,
                 &init_dsp,
+                cfg.realtime.initial_pose,
             )?;
 
             let mut tracks_pcm: Vec<Vec<f32>> = cfg
@@ -599,7 +638,7 @@ pub mod live {
                 }
             };
 
-            let rebuild_worker = SceneRebuildWorker::spawn_with_dsp(
+            let rebuild_worker = SceneRebuildWorker::spawn_with_dsp_and_pose(
                 cfg.bundle,
                 hrtf_at_fs,
                 cfg.initial_scene,
@@ -608,6 +647,7 @@ pub mod live {
                 engine_fs,
                 block,
                 swap_tx,
+                Some(Arc::clone(&atomic_pose)),
             );
 
             let stop_flag = Arc::new(AtomicBool::new(false));
