@@ -783,3 +783,100 @@ fn multi_source_single_with_fem_modes_matches_binaural_engine_per_band() {
         );
     }
 }
+
+/// 实测指向性音箱（CTA-2034 6-curve Spinorama，`DI ≈ 7 dB`）必须在 `BinauralEngine`
+/// 与 `MultiSourceEngine` 上均物理降低扩散混响功率（按 `diffuse_power_ratio = 1/Q`），
+/// 保持轴上直达能量不变，从而显著提升轴上直达混响比 DRR。
+#[test]
+fn cta2034_directional_speaker_reduces_diffuse_tail_and_raises_drr() {
+    use rart_core::render::directivity::Directivity;
+    let csv = "\
+Freq,On Axis,Listening Window,Early Reflections,Sound Power,ERDI,SPDI
+125,85.0,84.8,82.0,78.0,3.0,7.0
+250,85.0,84.8,82.0,78.0,3.0,7.0
+500,85.0,84.8,82.0,78.0,3.0,7.0
+1000,85.0,84.8,82.0,78.0,3.0,7.0
+2000,85.0,84.8,82.0,78.0,3.0,7.0
+4000,85.0,84.8,82.0,78.0,3.0,7.0
+";
+    let horn = Directivity::from_cta2034_table(csv, "synth-horn-7db").expect("parse cta2034");
+    let omni = Directivity::omni();
+
+    let b = box_bundle();
+    let scene = Scene {
+        listener: [3.2, 1.5, 1.25],
+        sources: vec![rart_spatial::Source {
+            name: "s0".into(),
+            pos: [0.6, 1.5, 1.25],
+            gain_db: 0.0,
+        }],
+    };
+    let aim = [1.0, 0.0, 0.0];
+    let map = hrtf();
+    let (fs, block) = (48000.0, 128);
+
+    // 1) BinauralEngine / MultiSourceEngine：脉冲响应前后窗 DRR（前 3.75 ms 直达 vs 60..350 ms 晚期混响尾）
+    let measure_drr = |use_multi: bool, dir: &Directivity| -> (f64, f64) {
+        let mut imp = vec![0.0f32; block * 160]; // ~0.427 s
+        imp[0] = 1.0;
+        let (mut l_all, mut r_all) = (Vec::with_capacity(imp.len()), Vec::with_capacity(imp.len()));
+        let (mut ol, mut or) = (vec![0.0f32; block], vec![0.0f32; block]);
+        if !use_multi {
+            let mut eng = BinauralEngine::new_with_source(
+                &b, &scene, &map, 0, fs, block, dir, aim,
+            )
+            .expect("binaural");
+            for ch in imp.chunks(block) {
+                eng.render_block_into(ch, Quat::IDENTITY, &mut ol, &mut or);
+                l_all.extend_from_slice(&ol);
+                r_all.extend_from_slice(&or);
+            }
+        } else {
+            let mut eng = rart_spatial::MultiSourceEngine::new_with_sources(
+                &b,
+                &scene,
+                &map,
+                fs,
+                block,
+                &[(dir, aim)],
+            )
+            .expect("multi");
+            for ch in imp.chunks(block) {
+                eng.render_block_into(&[ch], Quat::IDENTITY, &mut ol, &mut or);
+                l_all.extend_from_slice(&ol);
+                r_all.extend_from_slice(&or);
+            }
+        }
+        let energy = |a: usize, z: usize| -> f64 {
+            (a..z)
+                .map(|i| (l_all[i] as f64).powi(2) + (r_all[i] as f64).powi(2))
+                .sum()
+        };
+        let e_direct = energy(0, 180); // 0..3.75 ms（仅直达，早于最近一阶反射）
+        let e_late = energy(2880, 16800); // 60..350 ms（纯晚期 FDN 扩散场）
+        (e_direct, e_late)
+    };
+
+    for (label, use_multi) in [("BinauralEngine", false), ("MultiSourceEngine", true)] {
+        let (d_omni, l_omni) = measure_drr(use_multi, &omni);
+        let (d_horn, l_horn) = measure_drr(use_multi, &horn);
+        let direct_diff_db = 10.0 * (d_horn / d_omni).log10();
+        let late_diff_db = 10.0 * (l_horn / l_omni).log10();
+        let drr_gain_db = direct_diff_db - late_diff_db;
+        println!(
+            "{label}: direct Δ={direct_diff_db:+.2} dB, late Δ={late_diff_db:+.2} dB, DRR gain={drr_gain_db:+.2} dB"
+        );
+        assert!(
+            direct_diff_db.abs() < 0.3,
+            "{label} 轴上直达声不应偏移: {direct_diff_db:+.2} dB"
+        );
+        assert!(
+            late_diff_db < -5.5 && late_diff_db > -8.5,
+            "{label} DI≈7 dB 音箱晚期混响能量应下降约 7 dB，实测 {late_diff_db:+.2} dB"
+        );
+        assert!(
+            drr_gain_db > 5.5,
+            "{label} 轴上 DRR 应提升 >5.5 dB，实测 {drr_gain_db:+.2} dB"
+        );
+    }
+}

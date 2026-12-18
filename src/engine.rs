@@ -177,13 +177,15 @@ impl BinauralEngine {
         }
 
         // ── ⑤ 晚期：T60 用**统一口径**并按频率对齐到标准 6 带槽位（`S0-C / S1-B / PLAN22_6 R-5`）
-        // 电平采用与直达/早期同源的声压参考口径 `|H_late|² = 16π/A_b`（含声源 `gain²`），
-        // 并用 `conserve_first_order` 扣除已由一阶镜面渲染出去的能量，避免重复计入。
+        // 电平采用与直达/早期同源的声压参考口径 `|H_late|² = 16π/A_b`（含声源 `gain²` 及
+        // 4π 球面总辐射功率比 `diffuse_power_ratio = 1/Q`，指向性音箱少往墙面辐射的功率
+        // 物理上不会进入扩散混响场），并用 `conserve_first_order` 扣除已由一阶镜面渲染出去的能量。
         let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
         let mut tail = LateTail::build_pressure(&late_field, t_pole);
         let gain_sq = gain * gain;
-        for lsq in &mut tail.level_sq {
-            *lsq *= gain_sq;
+        let diff_pow = dir.diffuse_power_ratio();
+        for b in 0..N_BANDS {
+            tail.level_sq[b] *= gain_sq * diff_pow[b];
         }
         let mut early_spec_sq = [0.0f64; N_BANDS];
         for t in &early_out {
@@ -545,11 +547,21 @@ impl MultiSourceEngine {
         let mut owned_dirs = Vec::with_capacity(scene.sources.len());
         let mut diag = Vec::with_capacity(scene.sources.len());
         let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
+        let mut total_gain_sq = 0.0f64;
+        let mut weighted_diff_pow = [0.0f64; N_BANDS];
+        let mut simple_diff_pow_sum = [0.0f64; N_BANDS];
         let mut shared_fx: Option<f64> = None;
 
         for (si, src) in scene.sources.iter().enumerate() {
             let (dir, aim) = source_dirs[si];
             let gain = 10f64.powf(src.gain_db / 20.0);
+            let g2 = gain * gain;
+            let dp = dir.diffuse_power_ratio();
+            total_gain_sq += g2;
+            for b in 0..N_BANDS {
+                weighted_diff_pow[b] += g2 * dp[b];
+                simple_diff_pow_sum[b] += dp[b];
+            }
             source_gains.push(gain);
             source_positions.push(src.pos);
             source_aims.push(aim);
@@ -668,9 +680,22 @@ impl MultiSourceEngine {
             });
         }
 
-        // 共享房间 FDN 能量守恒（扣除各声源平均单位增益一阶镜面能量，与 BinauralEngine 单源同口径）
-        // 与可选 `f_x` 高通（有 `fem_modes` 时切除 `< f_x` 避免与模态路低频叠加 +3~+6 dB，`REV-P1-4`）
-        let n_src = scene.sources.len() as f64;
+        // 共享房间 FDN 能量守恒：
+        // 1. 按各声源 4π 球面辐射功率比 `diffuse_power_ratio = 1/Q` 缩放扩散场能量
+        //    （omni 为 1.0；实测指向性音箱按实测 Sound Power 物理降低晚期混响电平，推高临界距离 r_c = √(Q·A/16π)）；
+        // 2. 扣除各声源平均单位增益一阶镜面能量（与 BinauralEngine 单源同口径）；
+        // 3. 按房间平均自由程 τ_mfp = 4V/(cS) 设置物理 FDN 起振窗 [τ_mfp, 3·τ_mfp]，
+        //    避免最短延迟线 (~6.5 ms) 提前落入直达声 Haas 融合窗；
+        // 4. 可选 `f_x` 高通（有 `fem_modes` 时切除 `< f_x` 避免与模态路低频叠加 +3~+6 dB，`REV-P1-4`）。
+        let n_src = scene.sources.len().max(1) as f64;
+        for b in 0..N_BANDS {
+            let avg_dp = if total_gain_sq > 1e-18 {
+                weighted_diff_pow[b] / total_gain_sq
+            } else {
+                simple_diff_pow_sum[b] / n_src
+            };
+            shared_tail.level_sq[b] *= avg_dp;
+        }
         let avg_unit_early_spec_sq: [f64; N_BANDS] =
             std::array::from_fn(|b| unit_early_spec_sq_sum[b] / n_src);
         let (conserved_level_sq, _) = rart_core::render::late::conserve_first_order(
@@ -678,7 +703,21 @@ impl MultiSourceEngine {
             avg_unit_early_spec_sq,
         );
         shared_tail.level_sq = conserved_level_sq;
-        let shared_fdn = rart_core::render::late::FdnLate::new(&shared_tail, fs, 2, 30.0, None);
+        let mfp_s = if cache.surface > 1e-6 && cache.volume > 1e-6 {
+            4.0 * cache.volume / (cache.c * cache.surface)
+        } else {
+            0.015
+        };
+        // 采用单抽头纯几何预延迟 `Some((pre_t0, pre_t0))`（各线首回声起振 ≥ τ_mfp，
+        // 保持 16 路互质延迟线自然错开，同时避免多抽头反相起振核在低频倍频程引入梳状抵消）。
+        let pre_t0 = mfp_s.clamp(0.005, 0.030);
+        let shared_fdn = rart_core::render::late::FdnLate::new(
+            &shared_tail,
+            fs,
+            2,
+            30.0,
+            Some((pre_t0, pre_t0)),
+        );
         let shared_fdn_hp = shared_fx.map(|fx| {
             let fc = fx.clamp(20.0, fs * 0.45);
             [
