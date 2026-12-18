@@ -560,6 +560,15 @@ pub mod live {
                         let _ = pose_tx.try_push(stamp);
                         pose_tx.dropped_count()
                     }
+                    PoseDriver::External => {
+                        while !stop_prod.load(Ordering::Acquire) {
+                            let t_us = started_at.elapsed().as_micros() as u64;
+                            let q = atomic_pose_prod.load().q;
+                            let _ = pose_tx.try_push(PoseStamp { t_us, q });
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        pose_tx.dropped_count()
+                    }
                     PoseDriver::OrbitDps(dps) => {
                         while !stop_prod.load(Ordering::Acquire) {
                             let t_us = started_at.elapsed().as_micros() as u64;
@@ -751,6 +760,16 @@ pub mod live {
         #[inline]
         pub fn latest_pose(&self) -> PoseStamp {
             self.atomic_pose.load()
+        }
+
+        /// 外部位姿写入（在 `PoseDriver::External` 模式下供 Bevy 鼠标环视/相机朝向实时驱动双耳 HRTF）。
+        #[inline]
+        pub fn set_external_pose(&self, q: Quat) {
+            let t_us = self.started_at.elapsed().as_micros() as u64;
+            self.atomic_pose.store(PoseStamp {
+                t_us,
+                q: q.normalize(),
+            });
         }
 
         pub fn atomic_pose(&self) -> Arc<AtomicPose> {

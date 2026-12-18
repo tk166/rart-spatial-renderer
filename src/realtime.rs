@@ -1046,6 +1046,8 @@ pub enum PoseDriver {
     /// 开放可拓展头追配置驱动（RP2040 串口 / `.bin` 回放 / 开放 JSONL / 未来 AirPods Pro 等，
     /// 统一走 `TrackerProcessor` 标定、三轴零偏跟踪、重锚与降级保护）。
     Tracker(crate::tracker::TrackerConfig),
+    /// 宿主外部驱动（供 Bevy 等 GUI 鼠标环视/自定义位姿通过 `SpatialSession::set_external_pose` 实时写入）。
+    External,
 }
 
 #[cfg(feature = "realtime")]
@@ -1171,6 +1173,7 @@ pub mod cpal_out {
         let pcm = resample_mono(source_mono, source_fs, device_fs);
         let (mut pose_tx, pose_rx) = pose_channel(1024);
         let stats = RealtimeStats::new();
+        let init_pose = cfg.initial_pose;
         let mut cb = RealtimeCallback::new(engine, pose_rx, pcm, cfg, Arc::clone(&stats));
 
         let stream_cfg = cpal::StreamConfig {
@@ -1317,6 +1320,13 @@ pub mod cpal_out {
             match driver {
                 PoseDriver::Static(q) => {
                     let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
+                    pose_tx.dropped_count()
+                }
+                PoseDriver::External => {
+                    let _ = pose_tx.try_push(PoseStamp {
+                        t_us: 0,
+                        q: init_pose,
+                    });
                     pose_tx.dropped_count()
                 }
                 PoseDriver::OrbitDps(dps) => {
