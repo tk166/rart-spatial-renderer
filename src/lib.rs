@@ -42,6 +42,9 @@ pub use realtime::{
     EngineSwapTx, HotSwapPayload, PoseDriver, RealtimeCallback, RealtimeConfig, RealtimeControls,
     RealtimeStats, MAX_LIVE_SOURCES,
 };
+pub use rart_core::render::split::{
+    CrossoverFilter, PeqBand, PeqKind, SourceDspChain, SourceDspSpec,
+};
 pub use scene::{Scene, Source};
 #[cfg(feature = "realtime")]
 pub use session::live::{SpatialSession, SpatialSessionConfig};

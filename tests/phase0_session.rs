@@ -673,3 +673,91 @@ fn live_listener_position_pans_direct_sound_continuously_without_rebuild() {
         "跨过声源后声源位于听者右侧，右耳应明显更响：L={l_sq_2:.3e}, R={r_sq_2:.3e}"
     );
 }
+
+#[test]
+fn four_source_line_array_crossover_dsp_is_zero_alloc() {
+    use rart_core::render::directivity::Directivity;
+    use rart_spatial::{CrossoverFilter, PeqBand, PeqKind, SourceDspSpec};
+
+    let b = box_bundle();
+    let map = hrtf();
+    let (fs, block) = (48_000.0, 128);
+    let scene = Scene {
+        listener: [3.2, 1.5, 1.2],
+        sources: vec![
+            Source { name: "arr_l".into(), pos: [0.6, 0.8, 2.2], gain_db: 0.0 },
+            Source { name: "arr_r".into(), pos: [0.6, 2.2, 2.2], gain_db: 0.0 },
+            Source { name: "sub_l".into(), pos: [0.6, 0.8, 0.4], gain_db: 0.0 },
+            Source { name: "sub_r".into(), pos: [0.6, 2.2, 0.4], gain_db: 0.0 },
+        ],
+    };
+    let omni = Directivity::omni();
+    let dirs = [
+        (&omni, [1.0, 0.0, 0.0]),
+        (&omni, [1.0, 0.0, 0.0]),
+        (&omni, [1.0, 0.0, 0.0]),
+        (&omni, [1.0, 0.0, 0.0]),
+    ];
+    let dsp = vec![
+        SourceDspSpec {
+            crossover: CrossoverFilter::Lr4HighPass(80.0),
+            peq: vec![PeqBand { kind: PeqKind::HighShelf, freq_hz: 4000.0, q: 0.707, gain_db: 1.5 }],
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            invert_polarity: false,
+        },
+        SourceDspSpec {
+            crossover: CrossoverFilter::Lr4HighPass(80.0),
+            peq: vec![PeqBand { kind: PeqKind::HighShelf, freq_hz: 4000.0, q: 0.707, gain_db: 1.5 }],
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            invert_polarity: false,
+        },
+        SourceDspSpec {
+            crossover: CrossoverFilter::Lr4LowPass(80.0),
+            peq: Vec::new(),
+            gain_db: 2.0,
+            delay_ms: 1.8,
+            invert_polarity: false,
+        },
+        SourceDspSpec {
+            crossover: CrossoverFilter::Lr4LowPass(80.0),
+            peq: Vec::new(),
+            gain_db: 2.0,
+            delay_ms: 1.8,
+            invert_polarity: false,
+        },
+    ];
+
+    let eng = MultiSourceEngine::new_with_sources_and_dsp(&b, &scene, &map, fs, block, &dirs, &dsp)
+        .expect("4-source DSP engine");
+    let (_, pose_rx) = pose_channel(64);
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(1.0, true);
+    let trk = sine_track(fs, 220.0, 1.0, 0.25);
+    let mut cb = RealtimeCallback::new_live(
+        AudioEngine::Multi(eng),
+        pose_rx,
+        vec![trk.clone(), trk.clone(), trk.clone(), trk],
+        RealtimeConfig { gain: 1.0, looping: true, tail_drain_s: 0.5, ..RealtimeConfig::default() },
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        None,
+    );
+
+    let mut out = vec![0.0f32; 256 * 2];
+    cb.fill_interleaved(&mut out, 2); // 预热
+
+    reset_alloc_counters();
+    COUNTING.with(|c| c.set(true));
+    for _ in 0..16 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+    COUNTING.with(|c| c.set(false));
+
+    let (allocs, deallocs) = read_alloc_counters();
+    assert_eq!(allocs, 0, "4 路分频+PEQ+延迟线阵热路径不应堆分配");
+    assert_eq!(deallocs, 0, "4 路分频+PEQ+延迟线阵热路径不应堆释放");
+    let rms: f64 = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+    assert!(rms > 1e-4 && rms.is_finite(), "4 路分频输出应有有效能量: {rms}");
+}

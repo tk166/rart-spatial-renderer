@@ -18,6 +18,7 @@ use std::time::Duration;
 use rart_core::bundle::Bundle;
 use rart_core::hrtf::Map;
 use rart_core::render::directivity::Directivity;
+use rart_core::render::split::SourceDspSpec;
 
 use crate::engine::{MultiSourceEngine, RoomAcousticsCache};
 use crate::realtime::{
@@ -52,6 +53,8 @@ pub struct SceneUpdateRequest {
     pub scene: Option<Scene>,
     /// 可选逐声源指向性与世界系朝向（长度须与 `scene.sources.len()` 一致；`None` 则全向或沿用上次）。
     pub directivities: Option<Vec<(Directivity, [f64; 3])>>,
+    /// 可选逐声源前端零分配 Biquad DSP 链（LR4 分频 / PEQ / 对齐延迟；`None` 沿用上次）。
+    pub source_dsp: Option<Vec<SourceDspSpec>>,
     /// 可选新音轨列表（`None` 表示保留正在播放的音轨与游标，仅更新房间声学响应）。
     pub tracks: Option<Vec<TrackAudio>>,
     /// 交叉淡变时长（秒，默认 `0.030` = 30 ms）。
@@ -63,6 +66,7 @@ impl SceneUpdateRequest {
         Self {
             scene: Some(scene),
             directivities,
+            source_dsp: None,
             tracks: None,
             crossfade_s: 0.030,
         }
@@ -72,6 +76,7 @@ impl SceneUpdateRequest {
         Self {
             scene: None,
             directivities: None,
+            source_dsp: None,
             tracks: Some(tracks),
             crossfade_s: 0.030,
         }
@@ -100,6 +105,29 @@ impl SceneRebuildWorker {
         block: usize,
         swap_tx: EngineSwapTx,
     ) -> Self {
+        Self::spawn_with_dsp(
+            bundle,
+            hrtf_at_fs,
+            initial_scene,
+            initial_dirs,
+            Vec::new(),
+            fs,
+            block,
+            swap_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_dsp(
+        bundle: Arc<Bundle>,
+        hrtf_at_fs: Arc<Map>,
+        initial_scene: Scene,
+        initial_dirs: Vec<(Directivity, [f64; 3])>,
+        initial_dsp: Vec<SourceDspSpec>,
+        fs: f64,
+        block: usize,
+        swap_tx: EngineSwapTx,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<SceneUpdateRequest>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
@@ -114,6 +142,7 @@ impl SceneRebuildWorker {
                 hrtf_at_fs,
                 initial_scene,
                 initial_dirs,
+                initial_dsp,
                 fs,
                 block,
                 swap_tx,
@@ -168,6 +197,7 @@ fn worker_loop(
     hrtf_at_fs: Arc<Map>,
     mut cur_scene: Scene,
     mut cur_dirs: Vec<(Directivity, [f64; 3])>,
+    mut cur_dsp: Vec<SourceDspSpec>,
     fs: f64,
     block: usize,
     swap_tx: EngineSwapTx,
@@ -198,6 +228,7 @@ fn worker_loop(
         // 合并队列中积压的高频请求，仅构建最新一次状态
         let mut latest_scene = first.scene;
         let mut latest_dirs = first.directivities;
+        let mut latest_dsp = first.source_dsp;
         let mut latest_tracks = first.tracks;
         let mut crossfade_s = first.crossfade_s;
         while let Ok(more) = req_rx.try_recv() {
@@ -206,6 +237,9 @@ fn worker_loop(
             }
             if more.directivities.is_some() {
                 latest_dirs = more.directivities;
+            }
+            if more.source_dsp.is_some() {
+                latest_dsp = more.source_dsp;
             }
             if more.tracks.is_some() {
                 latest_tracks = more.tracks;
@@ -218,6 +252,9 @@ fn worker_loop(
         }
         if let Some(d) = latest_dirs {
             cur_dirs = d;
+        }
+        if let Some(dsp) = latest_dsp {
+            cur_dsp = dsp;
         }
         let n_src = cur_scene.sources.len();
         if n_src == 0 || n_src > MAX_LIVE_SOURCES {
@@ -232,12 +269,15 @@ fn worker_loop(
         if cur_dirs.len() != n_src {
             cur_dirs.resize_with(n_src, || (Directivity::omni(), [1.0, 0.0, 0.0]));
         }
+        if cur_dsp.len() != n_src {
+            cur_dsp.resize_with(n_src, SourceDspSpec::bypass);
+        }
 
         let dir_refs: Vec<(&Directivity, [f64; 3])> =
             cur_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
         let build_res = if let Some(ref cache) = room_cache {
-            MultiSourceEngine::new_with_cache(
+            MultiSourceEngine::new_with_cache_and_dsp(
                 &bundle,
                 cache,
                 &cur_scene,
@@ -245,15 +285,17 @@ fn worker_loop(
                 fs,
                 block,
                 &dir_refs,
+                &cur_dsp,
             )
         } else {
-            MultiSourceEngine::new_with_sources(
+            MultiSourceEngine::new_with_sources_and_dsp(
                 &bundle,
                 &cur_scene,
                 &hrtf_at_fs,
                 fs,
                 block,
                 &dir_refs,
+                &cur_dsp,
             )
         };
         match build_res {
@@ -302,6 +344,7 @@ pub mod live {
     use rart_core::hrtf::Map;
     use rart_core::pose::math::Quat;
     use rart_core::render::directivity::Directivity;
+    use rart_core::render::split::SourceDspSpec;
     use rart_core::runtime::{pose_channel, PoseStamp};
 
     use super::{SceneRebuildWorker, SceneUpdateRequest, TrackAudio};
@@ -327,6 +370,8 @@ pub mod live {
         pub initial_scene: Scene,
         /// 可选初始各声源指向性与朝向（留空则全部默认全向）。
         pub source_directivities: Vec<(Directivity, [f64; 3])>,
+        /// 可选初始各声源前端零分配 Biquad DSP 链（LR4 分频 / PEQ / 延迟；留空则全部直通）。
+        pub source_dsp: Vec<SourceDspSpec>,
         /// 各声源对应的单声道音轨（若仅 1 轨而多声源，超出部分静音）。
         pub tracks: Vec<TrackAudio>,
         /// DSP 内部块长（默认 128 samples）。
@@ -386,16 +431,21 @@ pub mod live {
             if init_dirs.len() != n_src {
                 init_dirs.resize_with(n_src, || (Directivity::omni(), [1.0, 0.0, 0.0]));
             }
+            let mut init_dsp = cfg.source_dsp;
+            if init_dsp.len() != n_src {
+                init_dsp.resize_with(n_src, SourceDspSpec::bypass);
+            }
             let dir_refs: Vec<(&Directivity, [f64; 3])> =
                 init_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
-            let engine = MultiSourceEngine::new_with_sources(
+            let engine = MultiSourceEngine::new_with_sources_and_dsp(
                 &cfg.bundle,
                 &cfg.initial_scene,
                 &hrtf_at_fs,
                 device_fs,
                 block,
                 &dir_refs,
+                &init_dsp,
             )?;
 
             let mut tracks_pcm: Vec<Vec<f32>> = cfg
@@ -527,11 +577,12 @@ pub mod live {
                 }
             };
 
-            let rebuild_worker = SceneRebuildWorker::spawn(
+            let rebuild_worker = SceneRebuildWorker::spawn_with_dsp(
                 cfg.bundle,
                 hrtf_at_fs,
                 cfg.initial_scene,
                 init_dirs,
+                init_dsp,
                 device_fs,
                 block,
                 swap_tx,

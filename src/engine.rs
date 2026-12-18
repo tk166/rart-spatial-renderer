@@ -24,7 +24,8 @@ use rart_core::render::directivity::Directivity;
 use rart_core::render::graph::{EngineConfig, Tap};
 use rart_core::render::late::{LateField, LateTail};
 use rart_core::render::spatial::{SpatialConfig, SpatialRenderer};
-use rart_core::room::absorption::{Absorber, N_BANDS};
+use rart_core::render::split::{SourceDspChain, SourceDspSpec};
+use rart_core::room::absorption::{Absorber, N_BANDS, OCTAVE_CENTERS_HZ};
 use rart_core::hrtf::Map;
 
 use crate::scene::Scene;
@@ -448,6 +449,8 @@ pub struct MultiSourceEngine {
     source_positions: Vec<[f64; 3]>,
     source_aims: Vec<[f64; 3]>,
     source_dirs: Vec<Directivity>,
+    /// 各声源前端零分配 Biquad IIR 链（LR4 分频 / PEQ / 声程对齐延迟）
+    source_dsp: Vec<SourceDspChain>,
     m_air: [f64; N_BANDS],
     shared_tail: LateTail,
     shared_fdn: rart_core::render::late::FdnLate,
@@ -461,6 +464,7 @@ pub struct MultiSourceEngine {
     /// 共享房间 FDN 的 6 带 T60（秒）
     pub shared_t60: [f64; N_BANDS],
     // ── 预分配零堆分配热路径缓冲 ──
+    dsp_buf: Vec<f32>,
     src_l: Vec<f32>,
     src_r: Vec<f32>,
     late_mix: Vec<f64>,
@@ -496,7 +500,21 @@ impl MultiSourceEngine {
         source_dirs: &[(&Directivity, [f64; 3])],
     ) -> Result<Self, String> {
         let cache = RoomAcousticsCache::new(bundle)?;
-        Self::new_with_cache(bundle, &cache, scene, map, fs, block, source_dirs)
+        Self::new_with_cache_and_dsp(bundle, &cache, scene, map, fs, block, source_dirs, &[])
+    }
+
+    /// 为场景中所有声源构建共享房间 FDN 双耳引擎（支持逐声源指向性与零分配 Biquad 分频/PEQ/延迟链）。
+    pub fn new_with_sources_and_dsp(
+        bundle: &Bundle,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+        source_dirs: &[(&Directivity, [f64; 3])],
+        source_dsp: &[SourceDspSpec],
+    ) -> Result<Self, String> {
+        let cache = RoomAcousticsCache::new(bundle)?;
+        Self::new_with_cache_and_dsp(bundle, &cache, scene, map, fs, block, source_dirs, source_dsp)
     }
 
     /// 复用 [`RoomAcousticsCache`] 快速构建多声源引擎（供后台漫游热重建复用，跳过网格与平面组重建）。
@@ -508,6 +526,21 @@ impl MultiSourceEngine {
         fs: f64,
         block: usize,
         source_dirs: &[(&Directivity, [f64; 3])],
+    ) -> Result<Self, String> {
+        Self::new_with_cache_and_dsp(bundle, cache, scene, map, fs, block, source_dirs, &[])
+    }
+
+    /// 复用 [`RoomAcousticsCache`] 快速构建多声源引擎（含逐路 Biquad 分频/PEQ/声程延迟链）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cache_and_dsp(
+        bundle: &Bundle,
+        cache: &RoomAcousticsCache,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+        source_dirs: &[(&Directivity, [f64; 3])],
+        source_dsp_specs: &[SourceDspSpec],
     ) -> Result<Self, String> {
         scene.validate()?;
         if scene.sources.is_empty() {
@@ -545,21 +578,31 @@ impl MultiSourceEngine {
         let mut source_positions = Vec::with_capacity(scene.sources.len());
         let mut source_aims = Vec::with_capacity(scene.sources.len());
         let mut owned_dirs = Vec::with_capacity(scene.sources.len());
+        let mut source_dsp = Vec::with_capacity(scene.sources.len());
         let mut diag = Vec::with_capacity(scene.sources.len());
         let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
-        let mut total_gain_sq = 0.0f64;
+        let mut total_band_pow = [0.0f64; N_BANDS];
         let mut weighted_diff_pow = [0.0f64; N_BANDS];
         let mut simple_diff_pow_sum = [0.0f64; N_BANDS];
         let mut shared_fx: Option<f64> = None;
 
         for (si, src) in scene.sources.iter().enumerate() {
             let (dir, aim) = source_dirs[si];
+            let dsp_spec = source_dsp_specs
+                .get(si)
+                .cloned()
+                .unwrap_or_else(SourceDspSpec::bypass);
+            let dsp_band_pow: [f64; N_BANDS] = std::array::from_fn(|b| {
+                dsp_spec.magnitude_sq_at(OCTAVE_CENTERS_HZ[b], fs)
+            });
+            source_dsp.push(SourceDspChain::new(&dsp_spec, fs));
             let gain = 10f64.powf(src.gain_db / 20.0);
             let g2 = gain * gain;
             let dp = dir.diffuse_power_ratio();
-            total_gain_sq += g2;
             for b in 0..N_BANDS {
-                weighted_diff_pow[b] += g2 * dp[b];
+                let w_b = g2 * dsp_band_pow[b];
+                total_band_pow[b] += w_b;
+                weighted_diff_pow[b] += w_b * dp[b];
                 simple_diff_pow_sum[b] += dp[b];
             }
             source_gains.push(gain);
@@ -612,7 +655,7 @@ impl MultiSourceEngine {
                     let inv_g = 1.0 / gain;
                     for b in 0..N_BANDS {
                         let ug = tap.gain[b] * inv_g;
-                        unit_early_spec_sq_sum[b] += ug * ug;
+                        unit_early_spec_sq_sum[b] += ug * ug * g2 * dsp_band_pow[b];
                     }
                 }
                 early_out.push(tap);
@@ -689,15 +732,21 @@ impl MultiSourceEngine {
         // 4. 可选 `f_x` 高通（有 `fem_modes` 时切除 `< f_x` 避免与模态路低频叠加 +3~+6 dB，`REV-P1-4`）。
         let n_src = scene.sources.len().max(1) as f64;
         for b in 0..N_BANDS {
-            let avg_dp = if total_gain_sq > 1e-18 {
-                weighted_diff_pow[b] / total_gain_sq
+            let avg_dp = if total_band_pow[b] > 1e-18 {
+                weighted_diff_pow[b] / total_band_pow[b]
             } else {
                 simple_diff_pow_sum[b] / n_src
             };
             shared_tail.level_sq[b] *= avg_dp;
         }
-        let avg_unit_early_spec_sq: [f64; N_BANDS] =
-            std::array::from_fn(|b| unit_early_spec_sq_sum[b] / n_src);
+        let avg_unit_early_spec_sq: [f64; N_BANDS] = std::array::from_fn(|b| {
+            let denom = if total_band_pow[b] > 1e-18 {
+                total_band_pow[b]
+            } else {
+                n_src
+            };
+            unit_early_spec_sq_sum[b] / denom
+        });
         let (conserved_level_sq, _) = rart_core::render::late::conserve_first_order(
             shared_tail.level_sq,
             avg_unit_early_spec_sq,
@@ -748,6 +797,7 @@ impl MultiSourceEngine {
             source_positions,
             source_aims,
             source_dirs: owned_dirs,
+            source_dsp,
             m_air,
             shared_tail,
             shared_fdn,
@@ -757,6 +807,7 @@ impl MultiSourceEngine {
             diffuse_coherence: 0.3,
             diag,
             shared_t60,
+            dsp_buf: vec![0.0f32; block],
             src_l: vec![0.0f32; block],
             src_r: vec![0.0f32; block],
             late_mix: vec![0.0f64; block],
@@ -820,8 +871,9 @@ impl MultiSourceEngine {
         std::mem::swap(&mut self.diffuse_l, &mut prev.diffuse_l);
         std::mem::swap(&mut self.diffuse_r, &mut prev.diffuse_r);
 
-        // Layer 1 + Layer 3：各声源移交直达卷积器并预热 6 带分频器与历史环
+        // Layer 1 + Layer 3：各声源移交直达卷积器、DSP 滤波/延迟状态，并预热 6 带分频器与历史环
         for si in 0..self.sources.len() {
+            self.source_dsp[si].carry_over_state_from(&prev.source_dsp[si]);
             self.sources[si].carry_over_from(&mut prev.sources[si]);
         }
         true
@@ -854,15 +906,21 @@ impl MultiSourceEngine {
 
         for (si, x) in inputs.iter().enumerate() {
             assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
+            let sig: &[f32] = if self.source_dsp[si].is_bypass() {
+                x
+            } else {
+                self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
+                &self.dsp_buf
+            };
             self.sources[si].process_split_add_into(
-                x,
+                sig,
                 q,
                 Some((cont_l, cont_r)),
                 Some((early_l, early_r)),
             );
             let g = self.source_gains[si];
             for k in 0..n {
-                let v = x[k];
+                let v = sig[k];
                 if v.is_finite() {
                     self.late_mix[k] += g * v as f64;
                 }
@@ -890,7 +948,13 @@ impl MultiSourceEngine {
         out_r.fill(0.0);
         for (si, x) in inputs.iter().enumerate() {
             assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
-            self.sources[si].process_split_add_into(x, q, None, Some((out_l, out_r)));
+            let sig: &[f32] = if self.source_dsp[si].is_bypass() {
+                x
+            } else {
+                self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
+                &self.dsp_buf
+            };
+            self.sources[si].process_split_add_into(sig, q, None, Some((out_l, out_r)));
         }
     }
 
@@ -938,12 +1002,18 @@ impl MultiSourceEngine {
 
         for (si, x) in inputs.iter().enumerate() {
             assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
-            self.sources[si].process_into(x, q, &mut self.src_l, &mut self.src_r);
+            let sig: &[f32] = if self.source_dsp[si].is_bypass() {
+                x
+            } else {
+                self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
+                &self.dsp_buf
+            };
+            self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
             let g = self.source_gains[si];
             for k in 0..n {
                 out_l[k] += self.src_l[k];
                 out_r[k] += self.src_r[k];
-                let v = x[k];
+                let v = sig[k];
                 if v.is_finite() {
                     self.late_mix[k] += g * v as f64;
                 }
