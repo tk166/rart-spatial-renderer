@@ -29,7 +29,9 @@ pub use calibration::{
     CalibrationStatus, LiveBiasTracker, PitchAxisCalibrationStatus, PitchAxisCalibrator,
     PitchAxisResult, StationaryCalibrator,
 };
-pub use engine::{align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine};
+pub use engine::{
+    align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine, RoomAcousticsCache,
+};
 pub use imu_serial::{
     autodetect_rp2040_port, list_serial_candidates, open_backend, JsonlStdinBackend,
     Rp2040BinBackend, Rp2040SerialBackend,

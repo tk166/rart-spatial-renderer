@@ -10,7 +10,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,21 +31,29 @@ struct ThreadCountingAlloc;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static DEALLOCS: Cell<usize> = const { Cell::new(0) };
 }
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+fn reset_alloc_counters() {
+    ALLOCS.with(|c| c.set(0));
+    DEALLOCS.with(|c| c.set(0));
+}
+
+fn read_alloc_counters() -> (usize, usize) {
+    (ALLOCS.with(|c| c.get()), DEALLOCS.with(|c| c.get()))
+}
 
 unsafe impl GlobalAlloc for ThreadCountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.with(|c| c.get()) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            ALLOCS.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if COUNTING.with(|c| c.get()) {
-            DEALLOCS.fetch_add(1, Ordering::Relaxed);
+            DEALLOCS.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -220,8 +228,7 @@ fn hot_swap_engine_and_tracks_zero_alloc_and_clickless() {
     // ── 硬门禁区间 1：发布多声源 + 音轨热切换（30 ms 交叉淡变），验证音频回调零分配 ──
     swap_tx.publish(payload_2);
 
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_alloc_counters();
 
     let mut max_step_diff = 0.0f32;
     let mut prev_l = out[out.len() - 2];
@@ -249,8 +256,9 @@ fn hot_swap_engine_and_tracks_zero_alloc_and_clickless() {
         }
     }
 
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "热切换交叉淡变期间音频回调发生堆分配");
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "热切换交叉淡变期间音频回调发生堆释放");
+    let (allocs1, deallocs1) = read_alloc_counters();
+    assert_eq!(allocs1, 0, "热切换交叉淡变期间音频回调发生堆分配");
+    assert_eq!(deallocs1, 0, "热切换交叉淡变期间音频回调发生堆释放");
     assert_eq!(stats.swaps_completed.load(Ordering::Relaxed), 1, "首次热切换未完成");
     assert!(
         max_step_diff < 0.25,
@@ -263,8 +271,7 @@ fn hot_swap_engine_and_tracks_zero_alloc_and_clickless() {
 
     // ── 硬门禁区间 2：再次仅换引擎（多源 → 单源）+ 暂停/恢复/跳转 ──
     swap_tx.publish(payload_3);
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_alloc_counters();
 
     for i in 0..25 {
         if i == 14 {
@@ -279,8 +286,9 @@ fn hot_swap_engine_and_tracks_zero_alloc_and_clickless() {
         COUNTING.with(|c| c.set(false));
     }
 
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "二次热切换/暂停恢复期间发生堆分配");
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "二次热切换/暂停恢复期间发生堆释放");
+    let (allocs2, deallocs2) = read_alloc_counters();
+    assert_eq!(allocs2, 0, "二次热切换/暂停恢复期间发生堆分配");
+    assert_eq!(deallocs2, 0, "二次热切换/暂停恢复期间发生堆释放");
     assert_eq!(stats.swaps_completed.load(Ordering::Relaxed), 2, "二次热切换未完成");
     assert!(swap_tx.reclaim_garbage(), "二次旧引擎应成功回收");
     assert!(
@@ -497,4 +505,171 @@ fn tracker_handle_atomic_pose_and_two_step_pitch_calibration() {
     );
     assert!((snap3.quat_wxyz[0] - latest.q.w).abs() < 1e-6);
     assert!((snap3.reference_yaw_deg - 90.0).abs() < 1e-6);
+}
+
+#[test]
+fn continuous_movement_three_stage_zero_alloc_and_fdn_never_resets() {
+    let fs = 48_000.0;
+    let block = 128usize;
+    let bundle = box_bundle();
+    let map = hrtf();
+
+    // 10 ms 宽带脉冲起振 + 后续静音，确保 60 ms 后仅剩晚期 FDN 混响尾自然衰减
+    let mut track = vec![0.0f32; (fs * 1.5) as usize];
+    for (i, s) in track.iter_mut().enumerate().take(480) {
+        let t = i as f64 / fs;
+        *s = (0.4 * (2.0 * std::f64::consts::PI * 620.0 * t).sin()
+            + 0.3 * (2.0 * std::f64::consts::PI * 1470.0 * t).sin()) as f32;
+    }
+
+    let scene_a = scene_1src([3.0, 2.0, 1.5], [1.2, 2.0, 1.5]);
+    let scene_b = scene_1src([3.5, 2.3, 1.5], [1.2, 2.0, 1.5]);
+
+    let eng_a = MultiSourceEngine::new(&bundle, &scene_a, &map, fs, block).unwrap();
+    let eng_b = MultiSourceEngine::new(&bundle, &scene_b, &map, fs, block).unwrap();
+
+    let (_pose_tx, pose_rx) = pose_channel(128);
+    let (swap_tx, swap_rx) = engine_swap_channel();
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(1.0, false);
+
+    let mut cb = RealtimeCallback::new_live(
+        AudioEngine::Multi(eng_a),
+        pose_rx,
+        vec![track],
+        RealtimeConfig {
+            initial_pose: Quat::IDENTITY,
+            gain: 1.0,
+            looping: false,
+            tail_drain_s: 2.0,
+            ..RealtimeConfig::default()
+        },
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        Some(swap_rx),
+    );
+
+    let mut out = vec![0.0f32; 256 * 2];
+    // 先跑 ~90 ms（直达与一阶早反早已过去，此时房间内仅有旺盛的晚期 FDN 混响尾）
+    for _ in 0..17 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+    let rms_before = (out.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+        / out.len() as f64)
+        .sqrt();
+    assert!(
+        rms_before > 1e-4,
+        "热切换前应存在清晰可测的晚期 FDN 混响尾，实测 rms={rms_before:.3e}"
+    );
+
+    // 在混响尾进行中投递同房间位移热切换（100 ms 早反长淡化），并开启零分配硬闸
+    let mut payload = Box::new(HotSwapPayload::engine_only(AudioEngine::Multi(eng_b)));
+    payload.crossfade_s = 0.100;
+    swap_tx.publish(payload);
+
+    reset_alloc_counters();
+    COUNTING.with(|c| c.set(true));
+
+    let mut post_rms = [0.0f64; 24];
+    for step in 0..24 {
+        let u = step as f64 / 23.0;
+        controls.set_listener_pos([3.0 + 0.5 * u, 2.0 + 0.3 * u, 1.5]);
+        cb.fill_interleaved(&mut out, 2);
+        let r = (out.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / out.len() as f64)
+            .sqrt();
+        post_rms[step] = r;
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let (allocs, deallocs) = read_alloc_counters();
+    assert_eq!(allocs, 0, "三段式连续漫游与状态移交期间音频回调发生堆分配: {allocs}");
+    assert_eq!(deallocs, 0, "三段式连续漫游与状态移交期间音频回调发生堆释放: {deallocs}");
+
+    // 关键硬门禁：若 FDN 被冷重置，切入后的前 20 ms 能量会骤跌 > 20 dB；
+    // 常驻移交下，刚切换后的 20 ms 内 RMS 应保持在同一衰减包络上（相对切换前跌幅 < 6 dB）。
+    let rms_after_early = post_rms[..4].iter().sum::<f64>() / 4.0;
+    let drop_db = 20.0 * (rms_after_early / rms_before).max(1e-12).log10();
+    assert!(
+        drop_db > -6.0,
+        "同房间位移热切换后晚期 FDN 混响尾不应抽空跌落：before={rms_before:.3e}, after={rms_after_early:.3e} ({drop_db:+.2} dB)"
+    );
+    assert!(
+        stats.swaps_completed.load(Ordering::Relaxed) >= 1,
+        "100 ms 早反长淡化应在 24×256 帧内顺利完成"
+    );
+    swap_tx.reclaim_garbage();
+}
+
+#[test]
+fn live_listener_position_pans_direct_sound_continuously_without_rebuild() {
+    let fs = 48_000.0;
+    let block = 128usize;
+    let bundle = box_bundle();
+    let map = hrtf();
+
+    // 声源位于 [2.5, 2.0, 1.5]，听者初始朝向 +X（+Y 在左耳，-Y 在右耳）
+    let scene = scene_1src([1.5, 2.0, 1.5], [2.5, 2.0, 1.5]);
+    let eng = MultiSourceEngine::new(&bundle, &scene, &map, fs, block).unwrap();
+    let track = sine_track(fs, 1200.0, 2.0, 0.25);
+
+    let (_pose_tx, pose_rx) = pose_channel(64);
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(1.0, true);
+
+    let mut cb = RealtimeCallback::new_live(
+        AudioEngine::Multi(eng),
+        pose_rx,
+        vec![track],
+        RealtimeConfig {
+            initial_pose: Quat::IDENTITY,
+            gain: 1.0,
+            looping: true,
+            tail_drain_s: 0.5,
+            ..RealtimeConfig::default()
+        },
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        None, // 故意不接 swap_rx，纯靠 Layer 1 每块直驱验证连续平动声像！
+    );
+
+    let mut out = vec![0.0f32; 256 * 2];
+    // 听者在声源右侧 (y=0.9 < 2.0) ⇒ 声源在听者左方 (+Y) ⇒ 左耳能量 > 右耳能量
+    controls.set_listener_pos([2.5, 0.9, 1.5]);
+    for _ in 0..12 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+    let (mut l_sq_1, mut r_sq_1) = (0.0f64, 0.0f64);
+    for ch in out.chunks_exact(2) {
+        l_sq_1 += (ch[0] as f64).powi(2);
+        r_sq_1 += (ch[1] as f64).powi(2);
+    }
+    assert!(
+        l_sq_1 > r_sq_1 * 1.15,
+        "声源在听者左侧时左耳应明显更响：L={l_sq_1:.3e}, R={r_sq_1:.3e}"
+    );
+
+    // 不重建引擎，连续平动跨过声源至另一侧 (y=3.1 > 2.0) ⇒ 声源变为在听者右方 (-Y) ⇒ 右耳更响
+    reset_alloc_counters();
+    COUNTING.with(|c| c.set(true));
+
+    for step in 0..24 {
+        let u = (step + 1) as f64 / 24.0;
+        controls.set_listener_pos([2.5, 0.9 + 2.2 * u, 1.5]);
+        cb.fill_interleaved(&mut out, 2);
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let (allocs, deallocs) = read_alloc_counters();
+    assert_eq!(allocs, 0, "连续更新直达声不应触发堆分配");
+    assert_eq!(deallocs, 0, "连续更新直达声不应触发堆释放");
+
+    let (mut l_sq_2, mut r_sq_2) = (0.0f64, 0.0f64);
+    for ch in out.chunks_exact(2) {
+        l_sq_2 += (ch[0] as f64).powi(2);
+        r_sq_2 += (ch[1] as f64).powi(2);
+    }
+    assert!(
+        r_sq_2 > l_sq_2 * 1.15,
+        "跨过声源后声源位于听者右侧，右耳应明显更响：L={l_sq_2:.3e}, R={r_sq_2:.3e}"
+    );
 }

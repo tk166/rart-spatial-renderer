@@ -327,19 +327,127 @@ impl BinauralEngine {
     }
 }
 
-/// **多声源共享房间 FDN 双耳渲染引擎**（`PLAN23_1 Phase D`）。
+/// 房间静态几何与声学参数缓存（`PLAN25 Phase 1.5`）。
+///
+/// 在漫游期间重复触发听点重算时，免去每帧重建 `MeshData`、`plane_groups`、吸声表与 `LateField`，
+/// 将单次后台早反重建提速 5–10×。
+pub struct RoomAcousticsCache {
+    mesh: MeshData,
+    groups: Vec<early::PlaneGroup>,
+    names: Vec<String>,
+    absorber: Absorber,
+    base_warnings: Vec<String>,
+    volume: f64,
+    surface: f64,
+    c: f64,
+    m_air: [f64; N_BANDS],
+    late_field: LateField,
+    shared_tail_base: LateTail,
+    tail_method: Vec<&'static str>,
+    tail_acceptable: bool,
+    f_x: f64,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    room_id_hash: u64,
+}
+
+impl RoomAcousticsCache {
+    pub fn new(bundle: &Bundle) -> Result<Self, String> {
+        let convention = rart_core::Convention::default();
+        let mesh = mesh_from_bundle(bundle)?;
+        let names: Vec<String> = bundle.materials.materials.keys().cloned().collect();
+        let (alpha, scatter, base_warnings) = align_bands(bundle);
+        let absorber = Absorber::new(names.clone(), alpha).with_scatter(scatter);
+
+        let mut areas = vec![0.0f64; names.len()];
+        let mut surface = 0.0f64;
+        for t in 0..mesh.faces.len() {
+            let a = mesh.area(t);
+            surface += a;
+            let mi = bundle.geometry.material_ids.get(t).copied().unwrap_or(0) as usize;
+            if mi < areas.len() {
+                areas[mi] += a;
+            }
+        }
+        let volume = bundle.topology.volume_m3;
+        let air = rart_core::phys::air::AirParams {
+            temperature_c: bundle.manifest.recipe.air_temperature_c.unwrap_or(20.0),
+            relative_humidity_pct: bundle.manifest.recipe.air_humidity_pct.unwrap_or(50.0),
+            pressure_kpa: 101.325,
+            band_eval: match bundle.manifest.recipe.air_band_eval.as_deref() {
+                Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
+                _ => rart_core::phys::air::BandFreqEval::Center,
+            },
+        };
+        let c = (331.3 + 0.606 * air.temperature_c).max(200.0);
+        let m_air: [f64; N_BANDS] = std::array::from_fn(|b| {
+            air.m_per_m_at_band(rart_core::room::absorption::OCTAVE_CENTERS_HZ[b])
+        });
+        let late_field = LateField::with_air(volume, surface, &areas, &absorber, air);
+        let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
+        let shared_tail_base = LateTail::build_pressure(&late_field, t_pole);
+        let t60_lf = if t_pole[0].is_finite() { t_pole[0] } else { late_field.t60[0] };
+        let f_x = rart_core::room::crossover::suggest_crossover(volume, surface, t60_lf.max(0.1), c)
+            .f_x
+            .unwrap_or(f64::NAN);
+        let groups = early::plane_groups(&mesh, 0.5, 1e-3);
+        let (lo, hi) = bbox(&mesh);
+
+        // 房间稳定指纹：用于判定热切换是否仍在同一房间内（可无缝继承常驻 FDN 与直达状态）
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(volume.to_bits());
+        mix(surface.to_bits());
+        mix(mesh.faces.len() as u64);
+        mix(mesh.verts.len() as u64);
+        for &t in &shared_tail_base.t60 {
+            mix(t.to_bits());
+        }
+
+        Ok(Self {
+            mesh,
+            groups,
+            names,
+            absorber,
+            base_warnings,
+            volume,
+            surface,
+            c,
+            m_air,
+            late_field,
+            shared_tail_base,
+            tail_method,
+            tail_acceptable,
+            f_x,
+            lo,
+            hi,
+            room_id_hash: h,
+        })
+    }
+}
+
+/// **多声源共享房间 FDN 双耳渲染引擎**（`PLAN23_1 Phase D` + `PLAN25 Phase 1.5` 三段式连续漫游）。
 ///
 /// # 架构特性
-/// 1. 房间几何、平面组、吸声表与重采样后 HRTF 表仅构造一次；
+/// 1. 房间几何、平面组、吸声表与重采样后 HRTF 表仅构造一次（[`RoomAcousticsCache`]）；
 /// 2. 每个声源拥有独立的直达声 + 一阶镜像早期反射 + 可选 FEM 声压模态路 + 逐路头追 HRTF；
-/// 3. **全场景共享一套 16 路正交 FDN 晚期混响与扩散场双耳卷积器**（按各声源增益线性混入），
-///    相比为每个声源复制 FDN 节省 `(K-1)/K` 晚场 CPU 开销且保持物理一致的共享房间尾；
-/// 4. 稳态与头动热路径 [`Self::render_block_into`] **严格零堆分配**。
+/// 3. **全场景共享一套 16 路正交 FDN 晚期混响与扩散场双耳卷积器**，同房间漫游切换时直接移交
+///    FDN 延迟线、扩散卷积器与直达卷积器状态（零重置、零分配），仅对预热后的早期+模态支路长淡化；
+/// 4. 稳态、连续移动与头动热路径 [`Self::render_block_into`] / [`Self::render_split_into`] **严格零堆分配**。
 pub struct MultiSourceEngine {
     pub fs: f64,
     pub block: usize,
+    room_id_hash: u64,
     sources: Vec<SpatialRenderer>,
     source_gains: Vec<f64>,
+    source_positions: Vec<[f64; 3]>,
+    source_aims: Vec<[f64; 3]>,
+    source_dirs: Vec<Directivity>,
+    m_air: [f64; N_BANDS],
+    shared_tail: LateTail,
     shared_fdn: rart_core::render::late::FdnLate,
     /// 当任意声源启用 `fem_modes` 时对共享 FDN 晚场施加与 `StreamEngine` 同阶的 `f_x` 高通（`Butter3`）
     shared_fdn_hp: Option<[rart_core::render::split::Butter3; 2]>,
@@ -385,6 +493,20 @@ impl MultiSourceEngine {
         block: usize,
         source_dirs: &[(&Directivity, [f64; 3])],
     ) -> Result<Self, String> {
+        let cache = RoomAcousticsCache::new(bundle)?;
+        Self::new_with_cache(bundle, &cache, scene, map, fs, block, source_dirs)
+    }
+
+    /// 复用 [`RoomAcousticsCache`] 快速构建多声源引擎（供后台漫游热重建复用，跳过网格与平面组重建）。
+    pub fn new_with_cache(
+        bundle: &Bundle,
+        cache: &RoomAcousticsCache,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+        source_dirs: &[(&Directivity, [f64; 3])],
+    ) -> Result<Self, String> {
         scene.validate()?;
         if scene.sources.is_empty() {
             return Err("多声源场景至少需要 1 个声源".into());
@@ -397,48 +519,14 @@ impl MultiSourceEngine {
             ));
         }
 
-        let convention = rart_core::Convention::default();
         let dst = scene.listener;
-        let mesh = mesh_from_bundle(bundle)?;
-        let names: Vec<String> = bundle.materials.materials.keys().cloned().collect();
-        let (alpha, scatter, base_warnings) = align_bands(bundle);
-        let absorber = Absorber::new(names.clone(), alpha).with_scatter(scatter);
-
-        let mut areas = vec![0.0f64; names.len()];
-        let mut surface = 0.0f64;
-        for t in 0..mesh.faces.len() {
-            let a = mesh.area(t);
-            surface += a;
-            let mi = bundle.geometry.material_ids.get(t).copied().unwrap_or(0) as usize;
-            if mi < areas.len() {
-                areas[mi] += a;
-            }
-        }
-        let volume = bundle.topology.volume_m3;
-        let air = rart_core::phys::air::AirParams {
-            temperature_c: bundle.manifest.recipe.air_temperature_c.unwrap_or(20.0),
-            relative_humidity_pct: bundle.manifest.recipe.air_humidity_pct.unwrap_or(50.0),
-            pressure_kpa: 101.325,
-            band_eval: match bundle.manifest.recipe.air_band_eval.as_deref() {
-                Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
-                _ => rart_core::phys::air::BandFreqEval::Center,
-            },
-        };
-        let c = (331.3 + 0.606 * air.temperature_c).max(200.0);
-        let m_air: [f64; N_BANDS] = std::array::from_fn(|b| {
-            air.m_per_m_at_band(rart_core::room::absorption::OCTAVE_CENTERS_HZ[b])
-        });
-        let late_field = LateField::with_air(volume, surface, &areas, &absorber, air);
-        let (t_pole, tail_method, tail_acceptable) = align_band_t60(bundle, convention);
-        let mut shared_tail = LateTail::build_pressure(&late_field, t_pole);
+        let mut shared_tail = cache.shared_tail_base.clone();
         let shared_t60 = shared_tail.t60;
-        let t60_lf = if t_pole[0].is_finite() { t_pole[0] } else { late_field.t60[0] };
-        let f_x = rart_core::room::crossover::suggest_crossover(volume, surface, t60_lf.max(0.1), c)
-            .f_x
-            .unwrap_or(f64::NAN);
+        let c = cache.c;
+        let m_air = cache.m_air;
+        let f_x = cache.f_x;
+        let (lo, hi) = (cache.lo, cache.hi);
 
-        // 平面组与重采样 HRTF 表全场景仅构建一次
-        let groups = early::plane_groups(&mesh, 0.5, 1e-3);
         let mut hrtf_warn = Vec::new();
         let map_use = if (map.fs as f64 - fs).abs() > 0.5 {
             hrtf_warn.push(format!(
@@ -452,17 +540,22 @@ impl MultiSourceEngine {
 
         let mut sources = Vec::with_capacity(scene.sources.len());
         let mut source_gains = Vec::with_capacity(scene.sources.len());
+        let mut source_positions = Vec::with_capacity(scene.sources.len());
+        let mut source_aims = Vec::with_capacity(scene.sources.len());
+        let mut owned_dirs = Vec::with_capacity(scene.sources.len());
         let mut diag = Vec::with_capacity(scene.sources.len());
         let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
         let mut shared_fx: Option<f64> = None;
-        let (lo, hi) = bbox(&mesh);
 
         for (si, src) in scene.sources.iter().enumerate() {
             let (dir, aim) = source_dirs[si];
             let gain = 10f64.powf(src.gain_db / 20.0);
             source_gains.push(gain);
+            source_positions.push(src.pos);
+            source_aims.push(aim);
+            owned_dirs.push(dir.clone());
 
-            let mut warnings = base_warnings.clone();
+            let mut warnings = cache.base_warnings.clone();
             warnings.extend(hrtf_warn.iter().cloned());
             for (label, p) in [("声源", src.pos), ("听者", dst)] {
                 for k in 0..3 {
@@ -487,15 +580,15 @@ impl MultiSourceEngine {
             );
 
             let taps = early::first_order(
-                &mesh,
-                &groups,
+                &cache.mesh,
+                &cache.groups,
                 src.pos,
                 dst,
                 &EarlyOpts { c, ..EarlyOpts::default() },
             );
             let mut early_out = Vec::with_capacity(taps.len());
             for t in &taps {
-                let refl = absorber.reflect(t);
+                let refl = cache.absorber.reflect(t);
                 let g_emit = dir.gain(unit(sub(t.point, src.pos)), aim);
                 let path_len = (t.d1 + t.d2).max(1e-6);
                 let mut amp = refl.specular;
@@ -559,18 +652,18 @@ impl MultiSourceEngine {
             sources.push(SpatialRenderer::new(&map_use, cfg, s_cfg));
             diag.push(Diag {
                 n_early: early_out.len(),
-                n_groups: groups.len(),
+                n_groups: cache.groups.len(),
                 direct_delay_ms: r / c * 1e3,
-                t60_sabine: late_field.t60,
-                material_names: names.clone(),
-                room_volume_m3: volume,
-                room_surface_m2: surface,
+                t60_sabine: cache.late_field.t60,
+                material_names: cache.names.clone(),
+                room_volume_m3: cache.volume,
+                room_surface_m2: cache.surface,
                 warnings,
                 n_modal: modal_params.len(),
                 f_x,
                 modal_disabled_reason,
-                t60_summary_method: tail_method.join(","),
-                t60_acceptable: tail_acceptable,
+                t60_summary_method: cache.tail_method.join(","),
+                t60_acceptable: cache.tail_acceptable,
                 directivity: dir.source.clone(),
             });
         }
@@ -585,7 +678,7 @@ impl MultiSourceEngine {
             avg_unit_early_spec_sq,
         );
         shared_tail.level_sq = conserved_level_sq;
-        let shared_fdn = rart_core::render::late::FdnLate::new(&shared_tail, fs, 2, 20.0, None);
+        let shared_fdn = rart_core::render::late::FdnLate::new(&shared_tail, fs, 2, 30.0, None);
         let shared_fdn_hp = shared_fx.map(|fx| {
             let fc = fx.clamp(20.0, fs * 0.45);
             [
@@ -610,8 +703,14 @@ impl MultiSourceEngine {
         Ok(Self {
             fs,
             block,
+            room_id_hash: cache.room_id_hash,
             sources,
             source_gains,
+            source_positions,
+            source_aims,
+            source_dirs: owned_dirs,
+            m_air,
+            shared_tail,
             shared_fdn,
             shared_fdn_hp,
             diffuse_l,
@@ -637,6 +736,148 @@ impl MultiSourceEngine {
     /// 累计所有声源方向性 HRIR 刷新次数（供 `RealtimeStats` 遥测）。
     pub fn ir_updates(&self) -> u64 {
         self.sources.iter().map(|s| s.ir_updates).sum()
+    }
+
+    /// **严格零堆分配**逐块连续更新直达声（Layer 1：距离 `1/r` + 空气吸收 + 指向性 + 世界到达方向）。
+    pub fn update_listener_live(&mut self, listener: [f64; 3]) {
+        if !listener.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        for si in 0..self.sources.len() {
+            let src_pos = self.source_positions[si];
+            let r = dist(src_pos, listener);
+            let r_eff = r.max(0.25);
+            let inv_r = 1.0 / r_eff;
+            let dir_to_src = unit(sub(src_pos, listener));
+            let emit_dir = unit(sub(listener, src_pos));
+            let g_emit = self.source_dirs[si].gain(emit_dir, self.source_aims[si]);
+            let gain = self.source_gains[si];
+            let band_gains: [f64; N_BANDS] = std::array::from_fn(|b| {
+                gain * g_emit[b] * (-0.5 * self.m_air[b] * r).exp() * inv_r
+            });
+            self.sources[si].update_direct_live(dir_to_src, band_gains);
+        }
+    }
+
+    /// **严格零堆分配**同房间状态移交：
+    /// - 移交常驻共享 FDN 延迟线、高通滤波器与扩散场卷积器，并以 `set_tail` 做 C⁰ 连续电平过渡；
+    /// - 移交各声源的常驻直达卷积器，并拷贝 6 带分频状态与早期反射历史环（预热新早反）。
+    ///
+    /// 返回 `true` 表示同房间兼容移交成功，调用方应进入三段式连续交叉淡化（直达+FDN 恒常 1.0，仅早反+模态淡化）。
+    pub fn carry_over_continuous_state_from(&mut self, prev: &mut MultiSourceEngine) -> bool {
+        if self.room_id_hash != prev.room_id_hash
+            || self.sources.len() != prev.sources.len()
+            || self.block != prev.block
+            || (self.fs - prev.fs).abs() > 0.5
+        {
+            return false;
+        }
+        // Layer 2：共享晚期 FDN 与扩散场卷积器无缝移交，绝不清零混响尾
+        std::mem::swap(&mut self.shared_fdn, &mut prev.shared_fdn);
+        self.shared_fdn.set_tail(&self.shared_tail);
+        if self.shared_fdn_hp.is_some() && prev.shared_fdn_hp.is_some() {
+            std::mem::swap(&mut self.shared_fdn_hp, &mut prev.shared_fdn_hp);
+        }
+        std::mem::swap(&mut self.diffuse_l, &mut prev.diffuse_l);
+        std::mem::swap(&mut self.diffuse_r, &mut prev.diffuse_r);
+
+        // Layer 1 + Layer 3：各声源移交直达卷积器并预热 6 带分频器与历史环
+        for si in 0..self.sources.len() {
+            self.sources[si].carry_over_from(&mut prev.sources[si]);
+        }
+        true
+    }
+
+    /// **严格零堆分配**分离渲染一块（供三段式连续热切换的新引擎使用）：
+    /// - `(cont_l, cont_r)`：常驻连续分量 = 直达声 + 共享 FDN 晚期混响（不参与场景淡化，恒常 1.0）；
+    /// - `(early_l, early_r)`：早期镜面/散射 + 低频模态分量（在 100–120 ms 内等功率淡入）。
+    pub fn render_split_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        cont_l: &mut [f32],
+        cont_r: &mut [f32],
+        early_l: &mut [f32],
+        early_r: &mut [f32],
+    ) {
+        let n = self.block;
+        assert_eq!(inputs.len(), self.sources.len(), "输入路数必须等于声源数");
+        assert_eq!(cont_l.len(), n);
+        assert_eq!(cont_r.len(), n);
+        assert_eq!(early_l.len(), n);
+        assert_eq!(early_r.len(), n);
+
+        cont_l.fill(0.0);
+        cont_r.fill(0.0);
+        early_l.fill(0.0);
+        early_r.fill(0.0);
+        self.late_mix.fill(0.0);
+
+        for (si, x) in inputs.iter().enumerate() {
+            assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
+            self.sources[si].process_split_add_into(
+                x,
+                q,
+                Some((cont_l, cont_r)),
+                Some((early_l, early_r)),
+            );
+            let g = self.source_gains[si];
+            for k in 0..n {
+                let v = x[k];
+                if v.is_finite() {
+                    self.late_mix[k] += g * v as f64;
+                }
+            }
+        }
+
+        self.render_shared_late_add_into(cont_l, cont_r);
+    }
+
+    /// **严格零堆分配**仅渲染早期反射 + 低频模态分量（供三段式连续热切换的淡出旧引擎使用，
+    /// 不触碰已移交给新引擎的直达卷积器与共享 FDN）。
+    pub fn render_early_modal_only_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        let n = self.block;
+        assert_eq!(inputs.len(), self.sources.len(), "输入路数必须等于声源数");
+        assert_eq!(out_l.len(), n);
+        assert_eq!(out_r.len(), n);
+
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        for (si, x) in inputs.iter().enumerate() {
+            assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
+            self.sources[si].process_split_add_into(x, q, None, Some((out_l, out_r)));
+        }
+    }
+
+    fn render_shared_late_add_into(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = self.block;
+        self.shared_fdn.process_mono_into(&self.late_mix, &mut self.late_chans);
+        if let Some(hp) = self.shared_fdn_hp.as_mut() {
+            for c in 0..2 {
+                for k in 0..n {
+                    self.late_chans[c][k] = hp[c].step(self.late_chans[c][k]);
+                }
+            }
+        }
+        let coh = self.diffuse_coherence.clamp(0.0, 1.0);
+        let side = (1.0 - coh * coh).max(0.0).sqrt();
+        for k in 0..n {
+            let l0 = self.late_chans[0][k];
+            self.late_in_l[k] = l0 as f32;
+            self.late_in_r[k] = (coh * l0 + side * self.late_chans[1][k]) as f32;
+        }
+        self.diffuse_l.process_into(&self.late_in_l, &mut self.conv_l);
+        self.diffuse_r.process_into(&self.late_in_r, &mut self.conv_r);
+        for k in 0..n {
+            out_l[k] += self.conv_l[k];
+            out_r[k] += self.conv_r[k];
+        }
     }
 
     /// **严格零堆分配**渲染一块多声源信号（`inputs.len() == num_sources()`，每路长 `block`）。
@@ -670,27 +911,7 @@ impl MultiSourceEngine {
             }
         }
 
-        self.shared_fdn.process_mono_into(&self.late_mix, &mut self.late_chans);
-        if let Some(hp) = self.shared_fdn_hp.as_mut() {
-            for c in 0..2 {
-                for k in 0..n {
-                    self.late_chans[c][k] = hp[c].step(self.late_chans[c][k]);
-                }
-            }
-        }
-        let coh = self.diffuse_coherence.clamp(0.0, 1.0);
-        let side = (1.0 - coh * coh).max(0.0).sqrt();
-        for k in 0..n {
-            let l0 = self.late_chans[0][k];
-            self.late_in_l[k] = l0 as f32;
-            self.late_in_r[k] = (coh * l0 + side * self.late_chans[1][k]) as f32;
-        }
-        self.diffuse_l.process_into(&self.late_in_l, &mut self.conv_l);
-        self.diffuse_r.process_into(&self.late_in_r, &mut self.conv_r);
-        for k in 0..n {
-            out_l[k] += self.conv_l[k];
-            out_r[k] += self.conv_r[k];
-        }
+        self.render_shared_late_add_into(out_l, out_r);
     }
 
     pub fn render_block(&mut self, inputs: &[&[f32]], q: Quat) -> (Vec<f32>, Vec<f32>) {

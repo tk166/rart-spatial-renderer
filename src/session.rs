@@ -19,7 +19,7 @@ use rart_core::bundle::Bundle;
 use rart_core::hrtf::Map;
 use rart_core::render::directivity::Directivity;
 
-use crate::engine::MultiSourceEngine;
+use crate::engine::{MultiSourceEngine, RoomAcousticsCache};
 use crate::realtime::{
     resample_mono, AudioEngine, EngineSwapTx, HotSwapPayload, MAX_LIVE_SOURCES,
 };
@@ -176,6 +176,15 @@ fn worker_loop(
     rebuilds_completed: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
+    // 一次性预构建房间静态几何与平面组缓存，后续漫游听点重算提速 5–10×
+    let room_cache = match RoomAcousticsCache::new(&bundle) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            set_err(&last_error, Some(e));
+            None
+        }
+    };
+
     while !stop.load(Ordering::Acquire) {
         // 定期在非音频线程回收音频回调归还的旧引擎/旧音轨
         swap_tx.reclaim_garbage();
@@ -227,14 +236,27 @@ fn worker_loop(
         let dir_refs: Vec<(&Directivity, [f64; 3])> =
             cur_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
-        match MultiSourceEngine::new_with_sources(
-            &bundle,
-            &cur_scene,
-            &hrtf_at_fs,
-            fs,
-            block,
-            &dir_refs,
-        ) {
+        let build_res = if let Some(ref cache) = room_cache {
+            MultiSourceEngine::new_with_cache(
+                &bundle,
+                cache,
+                &cur_scene,
+                &hrtf_at_fs,
+                fs,
+                block,
+                &dir_refs,
+            )
+        } else {
+            MultiSourceEngine::new_with_sources(
+                &bundle,
+                &cur_scene,
+                &hrtf_at_fs,
+                fs,
+                block,
+                &dir_refs,
+            )
+        };
+        match build_res {
             Ok(engine) => {
                 let tracks_resampled = latest_tracks.map(|ts| {
                     ts.into_iter()
@@ -731,7 +753,7 @@ pub mod live {
             self.controls.request_seek_sample(sample);
         }
 
-        /// 非阻塞提交新听点/声源场景，后台重建并以 30 ms 等功率交叉淡变无缝切换。
+        /// 非阻塞提交新听点/声源场景，后台重建并以等功率交叉淡变无缝切换。
         pub fn request_scene_update(
             &self,
             scene: Scene,
@@ -739,6 +761,24 @@ pub mod live {
         ) -> Result<(), String> {
             self.rebuild_worker
                 .request(SceneUpdateRequest::scene_only(scene, directivities))
+        }
+
+        /// 非阻塞提交新听点/声源场景并指定早期+模态交叉淡化时长（秒，如漫游时用 `0.120`）。
+        pub fn request_scene_update_with_crossfade(
+            &self,
+            scene: Scene,
+            directivities: Option<Vec<(Directivity, [f64; 3])>>,
+            crossfade_s: f64,
+        ) -> Result<(), String> {
+            let mut req = SceneUpdateRequest::scene_only(scene, directivities);
+            req.crossfade_s = crossfade_s;
+            self.rebuild_worker.request(req)
+        }
+
+        /// 零锁写入最新 RART 世界系听者位置（米），每音频块（2.67 ms）连续更新直达声距离衰减与双耳方位。
+        #[inline]
+        pub fn set_listener_position(&self, pos_rart: [f64; 3]) {
+            self.controls.set_listener_pos(pos_rart);
         }
 
         /// 非阻塞提交新音轨列表（后台重采样并无缝淡变切换）。

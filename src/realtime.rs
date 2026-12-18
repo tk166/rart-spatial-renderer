@@ -78,6 +78,57 @@ impl AudioEngine {
             }
         }
     }
+
+    #[inline]
+    pub fn update_listener_live(&mut self, pos: [f64; 3]) {
+        if let Self::Multi(e) = self {
+            e.update_listener_live(pos);
+        }
+    }
+
+    #[inline]
+    pub fn carry_over_continuous_state_from(&mut self, prev: &mut AudioEngine) -> bool {
+        match (self, prev) {
+            (Self::Multi(new_e), Self::Multi(old_e)) => {
+                new_e.carry_over_continuous_state_from(old_e)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn render_split_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        cont_l: &mut [f32],
+        cont_r: &mut [f32],
+        early_l: &mut [f32],
+        early_r: &mut [f32],
+    ) {
+        if let Self::Multi(e) = self {
+            e.render_split_into(inputs, q, cont_l, cont_r, early_l, early_r);
+        } else {
+            cont_l.fill(0.0);
+            cont_r.fill(0.0);
+            self.render_block_into(inputs, q, early_l, early_r);
+        }
+    }
+
+    #[inline]
+    pub fn render_early_modal_only_into(
+        &mut self,
+        inputs: &[&[f32]],
+        q: Quat,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        if let Self::Multi(e) = self {
+            e.render_early_modal_only_into(inputs, q, out_l, out_r);
+        } else {
+            self.render_block_into(inputs, q, out_l, out_r);
+        }
+    }
 }
 
 /// 后台线程提交至音频回调线程的无锁热切换载荷（含新引擎与可选新音轨）。
@@ -217,6 +268,10 @@ pub struct RealtimeControls {
     seek_sample: AtomicI64,
     source_gains_bits: [AtomicU32; MAX_LIVE_SOURCES],
     source_muted: [AtomicBool; MAX_LIVE_SOURCES],
+    // ── 实时听者坐标（Seqlock，GUI 每帧写入、音频回调每块零锁零分配读取直驱 Layer 1 直达声）──
+    listener_seq: AtomicU64,
+    listener_active: AtomicBool,
+    listener_xyz_bits: [AtomicU64; 3],
 }
 
 impl RealtimeControls {
@@ -228,7 +283,46 @@ impl RealtimeControls {
             seek_sample: AtomicI64::new(-1),
             source_gains_bits: std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             source_muted: std::array::from_fn(|_| AtomicBool::new(false)),
+            listener_seq: AtomicU64::new(0),
+            listener_active: AtomicBool::new(false),
+            listener_xyz_bits: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
         })
+    }
+
+    /// 零锁写入最新 RART 世界系听者坐标（米），每块实时驱动直达声距离衰减、空气吸收与双耳方位。
+    pub fn set_listener_pos(&self, pos: [f64; 3]) {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        self.listener_seq.fetch_add(1, Ordering::AcqRel);
+        self.listener_xyz_bits[0].store(pos[0].to_bits(), Ordering::Relaxed);
+        self.listener_xyz_bits[1].store(pos[1].to_bits(), Ordering::Relaxed);
+        self.listener_xyz_bits[2].store(pos[2].to_bits(), Ordering::Relaxed);
+        self.listener_active.store(true, Ordering::Release);
+        self.listener_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// 音频回调零锁读取最新听者坐标（若未启用动态听者坐标则返回 `None`）。
+    #[inline]
+    pub fn listener_pos(&self) -> Option<[f64; 3]> {
+        if !self.listener_active.load(Ordering::Acquire) {
+            return None;
+        }
+        for _ in 0..8 {
+            let s1 = self.listener_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let x = f64::from_bits(self.listener_xyz_bits[0].load(Ordering::Relaxed));
+            let y = f64::from_bits(self.listener_xyz_bits[1].load(Ordering::Relaxed));
+            let z = f64::from_bits(self.listener_xyz_bits[2].load(Ordering::Relaxed));
+            let s2 = self.listener_seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some([x, y, z]);
+            }
+        }
+        None
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -461,6 +555,8 @@ impl PoseClockSync {
 pub struct RealtimeCallback {
     engine: AudioEngine,
     fading_out: Option<Box<HotSwapPayload>>,
+    /// 当前热切换是否启用了三段式连续态移交（同房间漫游：直达+FDN 恒常 1.0，仅早反+模态淡化）。
+    continuous_swap: bool,
     xfade_pos: usize,
     xfade_len: usize,
     swap_rx: Option<EngineSwapRx>,
@@ -485,6 +581,9 @@ pub struct RealtimeCallback {
     /// 淡出引擎渲染临时缓冲（len = block）。
     xfade_l: Vec<f32>,
     xfade_r: Vec<f32>,
+    /// 三段式连续切换时的常驻连续分量缓冲（直达 + 共享 FDN，len = block）。
+    cont_l: Vec<f32>,
+    cont_r: Vec<f32>,
     /// 预分配双耳块输出 FIFO（len = block），适配任意宿主回调帧长。
     fifo_l: Vec<f32>,
     fifo_r: Vec<f32>,
@@ -544,6 +643,7 @@ impl RealtimeCallback {
         Self {
             engine,
             fading_out: None,
+            continuous_swap: false,
             xfade_pos: 0,
             xfade_len: 0,
             swap_rx,
@@ -565,6 +665,8 @@ impl RealtimeCallback {
             old_in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
             xfade_l: vec![0.0; block],
             xfade_r: vec![0.0; block],
+            cont_l: vec![0.0; block],
+            cont_r: vec![0.0; block],
             fifo_l: vec![0.0; block],
             fifo_r: vec![0.0; block],
             fifo_read: 0,
@@ -709,10 +811,16 @@ impl RealtimeCallback {
 
         // 将现有引擎换入 `incoming`（变为淡出槽），新引擎原地成为 `self.engine`，零堆分配
         std::mem::swap(&mut self.engine, &mut incoming.engine);
+        let tracks_changed = incoming.tracks.is_some();
         if let Some(ref mut new_tracks) = incoming.tracks {
             std::mem::swap(&mut self.tracks, new_tracks);
         }
-        let xfade_samples = (incoming.crossfade_s.clamp(0.002, 0.25) * self.fs).round() as usize;
+        // 同房间漫游（音轨不变）时零分配移交共享 FDN、直达卷积器与 6 带历史环，消除混响尾抽空与冷启动顿挫
+        self.continuous_swap = !tracks_changed
+            && self
+                .engine
+                .carry_over_continuous_state_from(&mut incoming.engine);
+        let xfade_samples = (incoming.crossfade_s.clamp(0.002, 0.50) * self.fs).round() as usize;
         self.xfade_len = xfade_samples.max(self.block);
         self.xfade_pos = 0;
         self.fading_out = Some(incoming);
@@ -841,33 +949,73 @@ impl RealtimeCallback {
         for i in 0..n_src {
             slice_refs[i] = &self.in_bufs[i];
         }
-        self.engine
-            .render_block_into(&slice_refs[..n_src], q, &mut self.fifo_l, &mut self.fifo_r);
+        // Layer 1：若宿主启用了实时听者坐标，每块（2.67 ms）零分配连续更新直达声增益与方位
+        if let Some(pos) = self.controls.listener_pos() {
+            self.engine.update_listener_live(pos);
+        }
 
-        // 若正处于无锁引擎热切换的 30 ms 等功率交叉淡变窗口内，并行渲染旧引擎并 cos/sin 混合
+        // 若正处于无锁引擎热切换的等功率交叉淡变窗口内：
+        // - 同房间连续切换（continuous_swap）：直达 + 共享 FDN 恒常 1.0 连续，仅早期+模态做长淡化；
+        // - 跨房间 / 换音轨切换：完整整引擎交叉淡化。
         let mut finish_swap = false;
-        if let Some(old_payload) = self.fading_out.as_mut() {
+        if self.fading_out.is_some() && self.continuous_swap {
+            self.engine.render_split_into(
+                &slice_refs[..n_src],
+                q,
+                &mut self.cont_l,
+                &mut self.cont_r,
+                &mut self.fifo_l,
+                &mut self.fifo_r,
+            );
+            let old_payload = self.fading_out.as_mut().unwrap();
             let old_n = old_payload.engine.num_sources().min(MAX_LIVE_SOURCES);
             let mut old_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
-            if let Some(ref old_tracks) = old_payload.tracks {
-                let mut tmp_gains = self.current_src_gains;
-                Self::fill_track_buffers(
-                    old_tracks,
-                    old_n,
-                    prev_read_pos,
-                    looping,
-                    self.block,
-                    &mut self.old_in_bufs,
-                    &mut tmp_gains,
-                    &self.controls,
-                    ramp_step,
-                );
-                for i in 0..old_n {
-                    old_refs[i] = &self.old_in_bufs[i];
-                }
-            } else {
-                // 若旧引擎声源数大于当前 `n_src`，补填超出部分的静默或轨道缓冲
-                if old_n > n_src {
+            for i in 0..old_n {
+                old_refs[i] = &self.in_bufs[i];
+            }
+            old_payload.engine.render_early_modal_only_into(
+                &old_refs[..old_n],
+                q,
+                &mut self.xfade_l,
+                &mut self.xfade_r,
+            );
+            let xlen = self.xfade_len.max(1) as f32;
+            for k in 0..self.block {
+                let t = ((self.xfade_pos + k) as f32 / xlen).clamp(0.0, 1.0);
+                let ang = t * std::f32::consts::FRAC_PI_2;
+                let g_old = ang.cos();
+                let g_new = ang.sin();
+                self.fifo_l[k] = self.cont_l[k] + g_old * self.xfade_l[k] + g_new * self.fifo_l[k];
+                self.fifo_r[k] = self.cont_r[k] + g_old * self.xfade_r[k] + g_new * self.fifo_r[k];
+            }
+            self.xfade_pos += self.block;
+            if self.xfade_pos >= self.xfade_len {
+                finish_swap = true;
+            }
+        } else {
+            self.engine
+                .render_block_into(&slice_refs[..n_src], q, &mut self.fifo_l, &mut self.fifo_r);
+
+            if let Some(old_payload) = self.fading_out.as_mut() {
+                let old_n = old_payload.engine.num_sources().min(MAX_LIVE_SOURCES);
+                let mut old_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
+                if let Some(ref old_tracks) = old_payload.tracks {
+                    let mut tmp_gains = self.current_src_gains;
+                    Self::fill_track_buffers(
+                        old_tracks,
+                        old_n,
+                        prev_read_pos,
+                        looping,
+                        self.block,
+                        &mut self.old_in_bufs,
+                        &mut tmp_gains,
+                        &self.controls,
+                        ramp_step,
+                    );
+                    for i in 0..old_n {
+                        old_refs[i] = &self.old_in_bufs[i];
+                    }
+                } else if old_n > n_src {
                     let mut tmp_gains = self.current_src_gains;
                     Self::fill_track_buffers(
                         &self.tracks,
@@ -888,28 +1036,29 @@ impl RealtimeCallback {
                         old_refs[i] = &self.in_bufs[i];
                     }
                 }
-            }
-            old_payload.engine.render_block_into(
-                &old_refs[..old_n],
-                q,
-                &mut self.xfade_l,
-                &mut self.xfade_r,
-            );
-            let xlen = self.xfade_len.max(1) as f32;
-            for k in 0..self.block {
-                let t = ((self.xfade_pos + k) as f32 / xlen).clamp(0.0, 1.0);
-                let ang = t * std::f32::consts::FRAC_PI_2;
-                let g_old = ang.cos();
-                let g_new = ang.sin();
-                self.fifo_l[k] = g_old * self.xfade_l[k] + g_new * self.fifo_l[k];
-                self.fifo_r[k] = g_old * self.xfade_r[k] + g_new * self.fifo_r[k];
-            }
-            self.xfade_pos += self.block;
-            if self.xfade_pos >= self.xfade_len {
-                finish_swap = true;
+                old_payload.engine.render_block_into(
+                    &old_refs[..old_n],
+                    q,
+                    &mut self.xfade_l,
+                    &mut self.xfade_r,
+                );
+                let xlen = self.xfade_len.max(1) as f32;
+                for k in 0..self.block {
+                    let t = ((self.xfade_pos + k) as f32 / xlen).clamp(0.0, 1.0);
+                    let ang = t * std::f32::consts::FRAC_PI_2;
+                    let g_old = ang.cos();
+                    let g_new = ang.sin();
+                    self.fifo_l[k] = g_old * self.xfade_l[k] + g_new * self.fifo_l[k];
+                    self.fifo_r[k] = g_old * self.xfade_r[k] + g_new * self.fifo_r[k];
+                }
+                self.xfade_pos += self.block;
+                if self.xfade_pos >= self.xfade_len {
+                    finish_swap = true;
+                }
             }
         }
         if finish_swap {
+            self.continuous_swap = false;
             if let Some(old_box) = self.fading_out.take() {
                 if let Some(rx) = self.swap_rx.as_ref() {
                     rx.recycle(old_box);
