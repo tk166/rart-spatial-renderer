@@ -438,10 +438,19 @@ pub struct RealtimeStats {
     pub ir_updates: AtomicU64,
     pub clipped_samples: AtomicU64,
     pub max_callback_us: AtomicU64,
+    /// 最近一次回调实际耗时（µs）
+    pub last_callback_us: AtomicU64,
+    /// 最近一次回调的时间预算（`n_frames / output_fs`，µs）
+    pub last_budget_us: AtomicU64,
+    /// 回调累计执行次数与累计耗时（用于计算滑动均值）
+    pub callbacks_count: AtomicU64,
+    pub total_callback_us: AtomicU64,
+    /// 回调超时（`elapsed_us > budget_us`）累计次数（实时 Xrun 爆音指示器）
+    pub xruns: AtomicU64,
     /// 峰值振幅的 `f32::to_bits()`（非负浮点数按位序单调递增，可用 `fetch_max`）。
     pub peak_bits: AtomicU32,
     pub finished: AtomicBool,
-    /// 已完成的无锁引擎热切换次数（每次 30 ms 交叉淡变收尾递增）。
+    /// 已完成的无锁引擎热切换次数（每次交叉淡变收尾递增）。
     pub swaps_completed: AtomicU64,
 }
 
@@ -456,6 +465,43 @@ impl RealtimeStats {
 
     pub fn peak_dbfs(&self) -> f64 {
         20.0 * (self.peak().max(1e-9) as f64).log10()
+    }
+
+    pub fn avg_callback_us(&self) -> u64 {
+        let c = self.callbacks_count.load(Ordering::Relaxed);
+        if c == 0 {
+            0
+        } else {
+            self.total_callback_us.load(Ordering::Relaxed) / c
+        }
+    }
+
+    /// 实时回调平均 CPU 占用率（% of callback budget）。
+    pub fn avg_cpu_load_pct(&self) -> f64 {
+        let b = self.last_budget_us.load(Ordering::Relaxed);
+        if b == 0 {
+            0.0
+        } else {
+            self.avg_callback_us() as f64 / b as f64 * 100.0
+        }
+    }
+
+    /// 最近一次回调瞬时 CPU 占用率（% of callback budget）。
+    pub fn last_cpu_load_pct(&self) -> f64 {
+        let b = self.last_budget_us.load(Ordering::Relaxed);
+        if b == 0 {
+            0.0
+        } else {
+            self.last_callback_us.load(Ordering::Relaxed) as f64 / b as f64 * 100.0
+        }
+    }
+
+    /// 清零峰值/均值/Xrun 统计（供 HUD 一键复位重新观测）。
+    pub fn reset_perf_peaks(&self) {
+        self.max_callback_us.store(0, Ordering::Relaxed);
+        self.callbacks_count.store(0, Ordering::Relaxed);
+        self.total_callback_us.store(0, Ordering::Relaxed);
+        self.xruns.store(0, Ordering::Relaxed);
     }
 
     pub fn is_finished(&self) -> bool {
@@ -551,6 +597,110 @@ impl PoseClockSync {
     }
 }
 
+const RESAMP_TAPS: usize = 16;
+const RESAMP_HALF: usize = RESAMP_TAPS / 2;
+const RESAMP_PHASES: usize = 256;
+
+/// 零堆分配、零三角函数查表 16 抽头 Blackman 窗 Sinc 立体声末端重采样器（`engine_fs → output_fs`）。
+///
+/// 当输出设备工作在高采样率（如 `96 / 192 kHz`）时，内部空间声学引擎运行在原生 `48 kHz`
+/// （避免 4× 滤波器与 4× HRIR 长度拖爆 RT CPU），仅在回调末端以 16 次乘加将双耳立体声平滑升采样至设备采样率。
+struct StereoOutputResampler {
+    passthrough: bool,
+    step: f64,
+    frac: f64,
+    ring_l: [f32; RESAMP_TAPS],
+    ring_r: [f32; RESAMP_TAPS],
+    ring_pos: usize,
+    lut: Vec<[f32; RESAMP_TAPS]>,
+}
+
+impl StereoOutputResampler {
+    fn new(engine_fs: f64, output_fs: f64) -> Self {
+        if (engine_fs - output_fs).abs() < 0.5 || engine_fs <= 0.0 || output_fs <= 0.0 {
+            return Self {
+                passthrough: true,
+                step: 1.0,
+                frac: 0.0,
+                ring_l: [0.0; RESAMP_TAPS],
+                ring_r: [0.0; RESAMP_TAPS],
+                ring_pos: 0,
+                lut: Vec::new(),
+            };
+        }
+        let step = engine_fs / output_fs;
+        let cutoff = 0.92 * (output_fs / engine_fs).min(1.0);
+        let mut lut = vec![[0.0f32; RESAMP_TAPS]; RESAMP_PHASES + 1];
+        let half = RESAMP_HALF as f64;
+        for p in 0..=RESAMP_PHASES {
+            let mu = p as f64 / RESAMP_PHASES as f64; // [0, 1]
+            let mut sum = 0.0f64;
+            let mut tmp = [0.0f64; RESAMP_TAPS];
+            for k in 0..RESAMP_TAPS {
+                // 延迟偏移：ring 中最新样本位于索引 0，较早样本为 1..15；
+                // 中心抽头位于 (RESAMP_HALF - 1) + mu（总群延迟 ~7.5 engine 样本 ≈ 0.16 ms）
+                let x = (k as f64) - (half - 1.0) - (1.0 - mu);
+                let sinc = if x.abs() < 1e-9 {
+                    cutoff
+                } else {
+                    let arg = std::f64::consts::PI * cutoff * x;
+                    arg.sin() / (std::f64::consts::PI * x)
+                };
+                // Blackman 窗（> 74 dB 阻带衰减，彻底抑制 48→192 kHz 镜像混叠）
+                let wn = (x + half) / (RESAMP_TAPS as f64);
+                let win = if wn <= 0.0 || wn >= 1.0 {
+                    0.0
+                } else {
+                    0.42 - 0.5 * (2.0 * std::f64::consts::PI * wn).cos()
+                        + 0.08 * (4.0 * std::f64::consts::PI * wn).cos()
+                };
+                let w = sinc * win;
+                tmp[k] = w;
+                sum += w;
+            }
+            let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+            for k in 0..RESAMP_TAPS {
+                lut[p][k] = (tmp[k] * inv) as f32;
+            }
+        }
+        Self {
+            passthrough: false,
+            step,
+            frac: 1.0, // 首个输出样本前立即拉入初始引擎样本
+            ring_l: [0.0; RESAMP_TAPS],
+            ring_r: [0.0; RESAMP_TAPS],
+            ring_pos: 0,
+            lut,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, l: f32, r: f32) {
+        self.ring_l[self.ring_pos] = l;
+        self.ring_r[self.ring_pos] = r;
+        self.ring_pos = (self.ring_pos + 1) & (RESAMP_TAPS - 1);
+    }
+
+    #[inline]
+    fn eval(&self) -> (f32, f32) {
+        let f_idx = self.frac * (RESAMP_PHASES as f64);
+        let p0 = (f_idx as usize).min(RESAMP_PHASES - 1);
+        let t = (f_idx - p0 as f64) as f32;
+        let w0 = &self.lut[p0];
+        let w1 = &self.lut[p0 + 1];
+        let newest = (self.ring_pos + RESAMP_TAPS - 1) & (RESAMP_TAPS - 1);
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for k in 0..RESAMP_TAPS {
+            let idx = (newest + RESAMP_TAPS - k) & (RESAMP_TAPS - 1);
+            let w = w0[k] + (w1[k] - w0[k]) * t;
+            acc_l += self.ring_l[idx] * w;
+            acc_r += self.ring_r[idx] * w;
+        }
+        (acc_l, acc_r)
+    }
+}
+
 /// 实时音频回调状态机（音频线程独占，构造后全程零分配、零锁）。
 pub struct RealtimeCallback {
     engine: AudioEngine,
@@ -572,6 +722,8 @@ pub struct RealtimeCallback {
     current_play_gain: f32,
     current_src_gains: [f32; MAX_LIVE_SOURCES],
     fs: f64,
+    output_fs: f64,
+    out_resampler: StereoOutputResampler,
     block: usize,
     samples_rendered: u64,
     /// 预分配多路声源块输入缓冲（`MAX_LIVE_SOURCES × block`）。
@@ -623,8 +775,25 @@ impl RealtimeCallback {
         controls: Arc<RealtimeControls>,
         swap_rx: Option<EngineSwapRx>,
     ) -> Self {
+        let fs = engine.fs();
+        Self::new_live_with_output_fs(engine, pose_rx, tracks, cfg, stats, controls, swap_rx, fs)
+    }
+
+    /// 构造支持内部声学引擎与输出设备独立采样率（如内部 `48 kHz` → 输出 `192 kHz` 零分配升采样）的实时回调状态机。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_live_with_output_fs(
+        engine: AudioEngine,
+        pose_rx: PoseConsumer,
+        tracks: Vec<Vec<f32>>,
+        cfg: RealtimeConfig,
+        stats: Arc<RealtimeStats>,
+        controls: Arc<RealtimeControls>,
+        swap_rx: Option<EngineSwapRx>,
+        output_fs: f64,
+    ) -> Self {
         let block = engine.block();
         let fs = engine.fs();
+        let out_resampler = StereoOutputResampler::new(fs, output_fs);
         let tail_drain_samples = (cfg.tail_drain_s.max(0.0) * fs).round() as usize;
         let tail_remaining = if controls.is_looping() {
             0
@@ -659,6 +828,8 @@ impl RealtimeCallback {
             current_play_gain: init_play,
             current_src_gains: init_src_gains,
             fs,
+            output_fs,
+            out_resampler,
             block,
             samples_rendered: 0,
             in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
@@ -723,51 +894,117 @@ impl RealtimeCallback {
 
         let target_gain = self.controls.master_gain_linear();
         let target_play = if self.controls.is_playing() { 1.0f32 } else { 0.0f32 };
-        let ramp_step = 1.0 / (0.005 * self.fs as f32).max(1.0); // 5 ms 无咔哒平滑斜坡
+        let ramp_step = 1.0 / (0.005 * self.output_fs as f32).max(1.0); // 5 ms 无咔哒平滑斜坡
 
         let mut written = 0usize;
         let mut local_peak = 0.0f32;
         let mut local_clipped = 0u64;
 
-        while written < n_frames {
-            if self.fifo_read >= self.fifo_len {
-                self.render_next_block();
-            }
-            let avail = self.fifo_len - self.fifo_read;
-            let take = avail.min(n_frames - written);
+        if self.out_resampler.passthrough {
+            while written < n_frames {
+                if self.fifo_read >= self.fifo_len {
+                    self.render_next_block();
+                }
+                let avail = self.fifo_len - self.fifo_read;
+                let take = avail.min(n_frames - written);
 
-            if channels == 2 {
-                for i in 0..take {
-                    self.current_gain = approach(self.current_gain, target_gain, ramp_step * target_gain.max(1.0));
-                    self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
-                    let g = self.current_gain * self.current_play_gain;
-                    let sl = self.fifo_l[self.fifo_read + i] * g;
-                    let sr = self.fifo_r[self.fifo_read + i] * g;
-                    local_peak = local_peak.max(sl.abs()).max(sr.abs());
-                    let cl = clamp_sample(sl, &mut local_clipped);
-                    let cr = clamp_sample(sr, &mut local_clipped);
-                    let base = (written + i) * 2;
-                    out[base] = cl;
-                    out[base + 1] = cr;
+                if channels == 2 {
+                    for i in 0..take {
+                        self.current_gain = approach(
+                            self.current_gain,
+                            target_gain,
+                            ramp_step * target_gain.max(1.0),
+                        );
+                        self.current_play_gain =
+                            approach(self.current_play_gain, target_play, ramp_step);
+                        let g = self.current_gain * self.current_play_gain;
+                        let sl = self.fifo_l[self.fifo_read + i] * g;
+                        let sr = self.fifo_r[self.fifo_read + i] * g;
+                        local_peak = local_peak.max(sl.abs()).max(sr.abs());
+                        let cl = clamp_sample(sl, &mut local_clipped);
+                        let cr = clamp_sample(sr, &mut local_clipped);
+                        let base = (written + i) * 2;
+                        out[base] = cl;
+                        out[base + 1] = cr;
+                    }
+                } else if channels == 1 {
+                    for i in 0..take {
+                        self.current_gain = approach(
+                            self.current_gain,
+                            target_gain,
+                            ramp_step * target_gain.max(1.0),
+                        );
+                        self.current_play_gain =
+                            approach(self.current_play_gain, target_play, ramp_step);
+                        let g = self.current_gain * self.current_play_gain;
+                        let s = 0.5
+                            * (self.fifo_l[self.fifo_read + i] + self.fifo_r[self.fifo_read + i])
+                            * g;
+                        local_peak = local_peak.max(s.abs());
+                        out[written + i] = clamp_sample(s, &mut local_clipped);
+                    }
+                } else {
+                    for i in 0..take {
+                        self.current_gain = approach(
+                            self.current_gain,
+                            target_gain,
+                            ramp_step * target_gain.max(1.0),
+                        );
+                        self.current_play_gain =
+                            approach(self.current_play_gain, target_play, ramp_step);
+                        let g = self.current_gain * self.current_play_gain;
+                        let sl = self.fifo_l[self.fifo_read + i] * g;
+                        let sr = self.fifo_r[self.fifo_read + i] * g;
+                        local_peak = local_peak.max(sl.abs()).max(sr.abs());
+                        let base = (written + i) * channels;
+                        out[base] = clamp_sample(sl, &mut local_clipped);
+                        out[base + 1] = clamp_sample(sr, &mut local_clipped);
+                        for c in 2..channels {
+                            out[base + c] = 0.0;
+                        }
+                    }
                 }
-            } else if channels == 1 {
-                for i in 0..take {
-                    self.current_gain = approach(self.current_gain, target_gain, ramp_step * target_gain.max(1.0));
-                    self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
-                    let g = self.current_gain * self.current_play_gain;
-                    let s = 0.5 * (self.fifo_l[self.fifo_read + i] + self.fifo_r[self.fifo_read + i]) * g;
+
+                self.fifo_read += take;
+                written += take;
+            }
+        } else {
+            // 零分配 16 抽头查表多相 Sinc 末端升采样（如内部 48 kHz 引擎 → 192 kHz 设备输出）
+            for i in 0..n_frames {
+                while self.out_resampler.frac >= 1.0 {
+                    if self.fifo_read >= self.fifo_len {
+                        self.render_next_block();
+                    }
+                    let l_in = self.fifo_l[self.fifo_read];
+                    let r_in = self.fifo_r[self.fifo_read];
+                    self.fifo_read += 1;
+                    self.out_resampler.push(l_in, r_in);
+                    self.out_resampler.frac -= 1.0;
+                }
+                let (raw_l, raw_r) = self.out_resampler.eval();
+                self.out_resampler.frac += self.out_resampler.step;
+
+                self.current_gain = approach(
+                    self.current_gain,
+                    target_gain,
+                    ramp_step * target_gain.max(1.0),
+                );
+                self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
+                let g = self.current_gain * self.current_play_gain;
+                let sl = raw_l * g;
+                let sr = raw_r * g;
+                if channels == 2 {
+                    local_peak = local_peak.max(sl.abs()).max(sr.abs());
+                    let base = i * 2;
+                    out[base] = clamp_sample(sl, &mut local_clipped);
+                    out[base + 1] = clamp_sample(sr, &mut local_clipped);
+                } else if channels == 1 {
+                    let s = 0.5 * (sl + sr);
                     local_peak = local_peak.max(s.abs());
-                    out[written + i] = clamp_sample(s, &mut local_clipped);
-                }
-            } else {
-                for i in 0..take {
-                    self.current_gain = approach(self.current_gain, target_gain, ramp_step * target_gain.max(1.0));
-                    self.current_play_gain = approach(self.current_play_gain, target_play, ramp_step);
-                    let g = self.current_gain * self.current_play_gain;
-                    let sl = self.fifo_l[self.fifo_read + i] * g;
-                    let sr = self.fifo_r[self.fifo_read + i] * g;
+                    out[i] = clamp_sample(s, &mut local_clipped);
+                } else {
                     local_peak = local_peak.max(sl.abs()).max(sr.abs());
-                    let base = (written + i) * channels;
+                    let base = i * channels;
                     out[base] = clamp_sample(sl, &mut local_clipped);
                     out[base + 1] = clamp_sample(sr, &mut local_clipped);
                     for c in 2..channels {
@@ -775,9 +1012,7 @@ impl RealtimeCallback {
                     }
                 }
             }
-
-            self.fifo_read += take;
-            written += take;
+            written = n_frames;
         }
 
         self.stats.frames_written.fetch_add(written as u64, Ordering::Relaxed);
@@ -786,7 +1021,15 @@ impl RealtimeCallback {
             self.stats.clipped_samples.fetch_add(local_clipped, Ordering::Relaxed);
         }
         let elapsed_us = t0.elapsed().as_micros() as u64;
+        let budget_us = ((n_frames as f64 / self.output_fs) * 1e6).round().max(1.0) as u64;
+        self.stats.last_callback_us.store(elapsed_us, Ordering::Relaxed);
+        self.stats.last_budget_us.store(budget_us, Ordering::Relaxed);
+        self.stats.callbacks_count.fetch_add(1, Ordering::Relaxed);
+        self.stats.total_callback_us.fetch_add(elapsed_us, Ordering::Relaxed);
         self.stats.max_callback_us.fetch_max(elapsed_us, Ordering::Relaxed);
+        if elapsed_us > budget_us {
+            self.stats.xruns.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// 块边界检查并启动无锁引擎热切换（音频线程不分配、不释放旧引擎）。

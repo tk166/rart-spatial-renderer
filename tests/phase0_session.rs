@@ -761,3 +761,69 @@ fn four_source_line_array_crossover_dsp_is_zero_alloc() {
     let rms: f64 = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
     assert!(rms > 1e-4 && rms.is_finite(), "4 路分频输出应有有效能量: {rms}");
 }
+
+#[test]
+fn output_upsampler_48k_to_192k_is_zero_alloc_and_preserves_tone() {
+    use rart_core::render::directivity::Directivity;
+
+    let b = box_bundle();
+    let map = hrtf();
+    let (eng_fs, out_fs, block) = (48_000.0, 192_000.0, 128);
+    let scene = Scene {
+        listener: [3.2, 1.5, 1.2],
+        sources: vec![Source { name: "s0".into(), pos: [0.6, 1.5, 1.2], gain_db: 0.0 }],
+    };
+    let omni = Directivity::omni();
+    let eng = MultiSourceEngine::new_with_sources(&b, &scene, &map, eng_fs, block, &[(&omni, [1.0, 0.0, 0.0])])
+        .expect("48k engine");
+    let (_, pose_rx) = pose_channel(64);
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(1.0, true);
+    let trk = sine_track(eng_fs, 1000.0, 1.0, 0.3);
+    let mut cb = RealtimeCallback::new_live_with_output_fs(
+        AudioEngine::Multi(eng),
+        pose_rx,
+        vec![trk],
+        RealtimeConfig { gain: 1.0, looping: true, tail_drain_s: 0.5, ..RealtimeConfig::default() },
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        None,
+        out_fs,
+    );
+
+    let mut out = vec![0.0f32; 512 * 2]; // 512 frames @ 192 kHz = 2.67 ms
+    for _ in 0..4 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+
+    reset_alloc_counters();
+    COUNTING.with(|c| c.set(true));
+    for _ in 0..16 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+    COUNTING.with(|c| c.set(false));
+
+    let (allocs, deallocs) = read_alloc_counters();
+    assert_eq!(allocs, 0, "48->192 kHz 末端升采样热路径不应堆分配");
+    assert_eq!(deallocs, 0, "48->192 kHz 末端升采样热路径不应堆释放");
+    assert_eq!(stats.last_budget_us.load(Ordering::Relaxed), 2667);
+    let rms: f64 = (out.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+    assert!(rms > 1e-3 && rms.is_finite(), "48->192 kHz 升采样输出能量异常: {rms}");
+
+    // 验证 1 kHz 主频精确保持在 192 kHz 输出上，无 48 kHz 镜像杂散（Goertzel 能量比 > 40 dB）
+    let left: Vec<f64> = out.chunks_exact(2).map(|c| c[0] as f64).collect();
+    let tone_energy = |f_hz: f64| -> f64 {
+        let w = 2.0 * std::f64::consts::PI * f_hz / out_fs;
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &x) in left.iter().enumerate() {
+            let win = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / left.len() as f64).cos();
+            re += x * win * (w * i as f64).cos();
+            im += x * win * (w * i as f64).sin();
+        }
+        re * re + im * im
+    };
+    let e_sig = tone_energy(1000.0);
+    let e_img = tone_energy(47_000.0) + tone_energy(49_000.0);
+    let snr_db = 10.0 * (e_sig / e_img.max(1e-30)).log10();
+    assert!(snr_db > 55.0, "48->192 kHz 镜像抑制应 >55 dB，实测 {snr_db:.1} dB");
+}

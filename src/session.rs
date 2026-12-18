@@ -88,6 +88,7 @@ pub struct SceneRebuildWorker {
     req_tx: Sender<SceneUpdateRequest>,
     stop: Arc<AtomicBool>,
     rebuilds_completed: Arc<AtomicU64>,
+    last_rebuild_us: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     join: Option<JoinHandle<()>>,
 }
@@ -133,6 +134,8 @@ impl SceneRebuildWorker {
         let stop_w = Arc::clone(&stop);
         let rebuilds_completed = Arc::new(AtomicU64::new(0));
         let rebuilds_w = Arc::clone(&rebuilds_completed);
+        let last_rebuild_us = Arc::new(AtomicU64::new(0));
+        let last_rebuild_w = Arc::clone(&last_rebuild_us);
         let last_error = Arc::new(Mutex::new(None));
         let last_err_w = Arc::clone(&last_error);
 
@@ -149,6 +152,7 @@ impl SceneRebuildWorker {
                 req_rx,
                 stop_w,
                 rebuilds_w,
+                last_rebuild_w,
                 last_err_w,
             );
         });
@@ -157,6 +161,7 @@ impl SceneRebuildWorker {
             req_tx,
             stop,
             rebuilds_completed,
+            last_rebuild_us,
             last_error,
             join: Some(join),
         }
@@ -171,6 +176,10 @@ impl SceneRebuildWorker {
 
     pub fn rebuilds_completed(&self) -> u64 {
         self.rebuilds_completed.load(Ordering::Acquire)
+    }
+
+    pub fn last_rebuild_us(&self) -> u64 {
+        self.last_rebuild_us.load(Ordering::Acquire)
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -204,6 +213,7 @@ fn worker_loop(
     req_rx: Receiver<SceneUpdateRequest>,
     stop: Arc<AtomicBool>,
     rebuilds_completed: Arc<AtomicU64>,
+    last_rebuild_us: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     // 一次性预构建房间静态几何与平面组缓存，后续漫游听点重算提速 5–10×
@@ -276,6 +286,7 @@ fn worker_loop(
         let dir_refs: Vec<(&Directivity, [f64; 3])> =
             cur_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
+        let t_rebuild = std::time::Instant::now();
         let build_res = if let Some(ref cache) = room_cache {
             MultiSourceEngine::new_with_cache_and_dsp(
                 &bundle,
@@ -311,6 +322,7 @@ fn worker_loop(
                     crossfade_s,
                 });
                 swap_tx.publish(payload);
+                last_rebuild_us.store(t_rebuild.elapsed().as_micros() as u64, Ordering::Release);
                 rebuilds_completed.fetch_add(1, Ordering::Release);
                 set_err(&last_error, None);
             }
@@ -389,6 +401,7 @@ pub mod live {
     pub struct SpatialSession {
         device_name: String,
         device_fs: f64,
+        engine_fs: f64,
         channels: usize,
         stream: Option<cpal::Stream>,
         stop_flag: Arc<AtomicBool>,
@@ -420,9 +433,17 @@ pub mod live {
                 .default_output_config()
                 .map_err(|e| format!("读取设备配置失败: {e}"))?;
 
-            // 一次性按设备采样率重采样 HRTF，供初始引擎与后续热重建共享
-            let hrtf_at_fs = if (cfg.hrtf.fs as f64 - device_fs).abs() > 0.5 {
-                Arc::new(cfg.hrtf.resample_to(device_fs as f32))
+            // 当设备运行在高采样率（如 96 / 192 kHz）时，内部声学 DSP 恒定运行在原生 48 kHz
+            // （避免 4× FDN/LR4 与 4× HRIR 长度压爆实时回调 CPU），仅在回调末端零分配 16 抽头升采样至设备采样率。
+            let engine_fs = if device_fs > 50_000.0 {
+                48_000.0
+            } else {
+                device_fs
+            };
+
+            // 一次性按内部引擎采样率重采样 HRTF，供初始引擎与后续热重建共享
+            let hrtf_at_fs = if (cfg.hrtf.fs as f64 - engine_fs).abs() > 0.5 {
+                Arc::new(cfg.hrtf.resample_to(engine_fs as f32))
             } else {
                 Arc::clone(&cfg.hrtf)
             };
@@ -442,7 +463,7 @@ pub mod live {
                 &cfg.bundle,
                 &cfg.initial_scene,
                 &hrtf_at_fs,
-                device_fs,
+                engine_fs,
                 block,
                 &dir_refs,
                 &init_dsp,
@@ -451,7 +472,7 @@ pub mod live {
             let mut tracks_pcm: Vec<Vec<f32>> = cfg
                 .tracks
                 .iter()
-                .map(|t| resample_mono(&t.samples, t.fs, device_fs))
+                .map(|t| resample_mono(&t.samples, t.fs, engine_fs))
                 .collect();
             if tracks_pcm.is_empty() {
                 tracks_pcm.push(Vec::new());
@@ -491,7 +512,7 @@ pub mod live {
                     }))
                 });
 
-            let mut cb = RealtimeCallback::new_live(
+            let mut cb = RealtimeCallback::new_live_with_output_fs(
                 AudioEngine::Multi(engine),
                 pose_rx,
                 tracks_pcm,
@@ -499,6 +520,7 @@ pub mod live {
                 Arc::clone(&stats),
                 Arc::clone(&controls),
                 Some(swap_rx),
+                device_fs,
             );
 
             let stream_cfg = cpal::StreamConfig {
@@ -583,7 +605,7 @@ pub mod live {
                 cfg.initial_scene,
                 init_dirs,
                 init_dsp,
-                device_fs,
+                engine_fs,
                 block,
                 swap_tx,
             );
@@ -748,6 +770,7 @@ pub mod live {
             Ok(Self {
                 device_name,
                 device_fs,
+                engine_fs,
                 channels,
                 stream: Some(stream),
                 stop_flag,
@@ -769,6 +792,14 @@ pub mod live {
 
         pub fn device_fs(&self) -> f64 {
             self.device_fs
+        }
+
+        pub fn engine_fs(&self) -> f64 {
+            self.engine_fs
+        }
+
+        pub fn last_rebuild_ms(&self) -> f64 {
+            self.rebuild_worker.last_rebuild_us() as f64 * 1e-3
         }
 
         pub fn channels(&self) -> usize {
@@ -800,7 +831,7 @@ pub mod live {
         }
 
         pub fn seek_sec(&self, sec: f64) {
-            let sample = (sec.max(0.0) * self.device_fs).round() as usize;
+            let sample = (sec.max(0.0) * self.engine_fs).round() as usize;
             self.controls.request_seek_sample(sample);
         }
 
