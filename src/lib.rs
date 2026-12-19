@@ -30,7 +30,8 @@ pub use calibration::{
     PitchAxisResult, StationaryCalibrator,
 };
 pub use engine::{
-    align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine, RoomAcousticsCache,
+    align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine, RenderProfile,
+    RoomAcousticsCache,
 };
 pub use imu_serial::{
     autodetect_rp2040_port, list_serial_candidates, open_backend, JsonlStdinBackend,
@@ -42,11 +43,12 @@ pub use realtime::{
     EngineSwapTx, HotSwapPayload, PoseDriver, RealtimeCallback, RealtimeConfig, RealtimeControls,
     RealtimeStats, MAX_LIVE_SOURCES,
 };
+pub use rart_core::render::spatial::{EarlySpatialMode, FoaBinauralDecoder};
 pub use rart_core::render::split::{
     CrossoverFilter, PeqBand, PeqKind, SourceDspChain, SourceDspSpec,
 };
 pub use scene::{Scene, Source};
-#[cfg(feature = "realtime")]
+#[cfg(all(feature = "realtime", not(target_arch = "wasm32")))]
 pub use session::live::{SpatialSession, SpatialSessionConfig};
 pub use session::{SceneRebuildWorker, SceneUpdateRequest, TrackAudio};
 pub use tracker::{

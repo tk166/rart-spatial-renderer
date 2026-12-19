@@ -610,7 +610,18 @@ fn live_listener_position_pans_direct_sound_continuously_without_rebuild() {
     // 声源位于 [2.5, 2.0, 1.5]，听者初始朝向 +X（+Y 在左耳，-Y 在右耳）
     let scene = scene_1src([1.5, 2.0, 1.5], [2.5, 2.0, 1.5]);
     let eng = MultiSourceEngine::new(&bundle, &scene, &map, fs, block).unwrap();
-    let track = sine_track(fs, 1200.0, 2.0, 0.25);
+    // 采用宽带确定性噪声激励，避免单频 1.2 kHz 正弦在混响小盒内随 FDN 相位产生单点驻波相消
+    let n_tr = (fs * 2.0) as usize;
+    let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+    let track: Vec<f32> = (0..n_tr)
+        .map(|_| {
+            prng ^= prng >> 12;
+            prng ^= prng << 25;
+            prng ^= prng >> 27;
+            let u = (prng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+            ((u * 2.0 - 1.0) * 0.25) as f32
+        })
+        .collect();
 
     let (_pose_tx, pose_rx) = pose_channel(64);
     let stats = RealtimeStats::new();

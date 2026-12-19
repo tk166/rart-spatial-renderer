@@ -15,6 +15,7 @@
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use rart_core::pose::math::Quat;
@@ -322,6 +323,8 @@ pub struct RealtimeControls {
     listener_seq: AtomicU64,
     listener_active: AtomicBool,
     listener_xyz_bits: [AtomicU64; 3],
+    /// 声道自检纯音触发器（0 = 无，1 = 仅左声道 Ch0 440 Hz，2 = 仅右声道 Ch1 440 Hz）。
+    channel_ping_cmd: AtomicU32,
 }
 
 impl RealtimeControls {
@@ -336,6 +339,7 @@ impl RealtimeControls {
             listener_seq: AtomicU64::new(0),
             listener_active: AtomicBool::new(false),
             listener_xyz_bits: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            channel_ping_cmd: AtomicU32::new(0),
         })
     }
 
@@ -447,6 +451,17 @@ impl RealtimeControls {
             None
         }
     }
+
+    /// 触发一次 0.45 s 单声道 440 Hz 物理通道自检纯音（`right_channel = false` 仅 Ch0 左，`true` 仅 Ch1 右）。
+    pub fn trigger_channel_ping(&self, right_channel: bool) {
+        self.channel_ping_cmd
+            .store(if right_channel { 2 } else { 1 }, Ordering::Release);
+    }
+
+    #[inline]
+    fn take_channel_ping(&self) -> u32 {
+        self.channel_ping_cmd.swap(0, Ordering::AcqRel)
+    }
 }
 
 /// 实时播放配置。
@@ -499,6 +514,11 @@ pub struct RealtimeStats {
     pub xruns: AtomicU64,
     /// 峰值振幅的 `f32::to_bits()`（非负浮点数按位序单调递增，可用 `fetch_max`）。
     pub peak_bits: AtomicU32,
+    /// 实时输出至驱动的 Ch0(L) / Ch1(R) 滑动 RMS（`f32::to_bits()`，用于实锤左右耳电平与 ILD）。
+    pub rms_l_bits: AtomicU32,
+    pub rms_r_bits: AtomicU32,
+    /// 音频回调线程当前实际渲染所用头姿的 `yaw_deg`（`f32::to_bits()`，用于核对是否与 UI/IMU 同步）。
+    pub active_yaw_deg_bits: AtomicU32,
     pub finished: AtomicBool,
     /// 已完成的无锁引擎热切换次数（每次交叉淡变收尾递增）。
     pub swaps_completed: AtomicU64,
@@ -515,6 +535,25 @@ impl RealtimeStats {
 
     pub fn peak_dbfs(&self) -> f64 {
         20.0 * (self.peak().max(1e-9) as f64).log10()
+    }
+
+    pub fn rms_l_dbfs(&self) -> f64 {
+        let v = f32::from_bits(self.rms_l_bits.load(Ordering::Relaxed));
+        20.0 * (v.max(1e-6) as f64).log10()
+    }
+
+    pub fn rms_r_dbfs(&self) -> f64 {
+        let v = f32::from_bits(self.rms_r_bits.load(Ordering::Relaxed));
+        20.0 * (v.max(1e-6) as f64).log10()
+    }
+
+    /// 实测输出端 `ILD = L_dBFS - R_dBFS`（负值表示 Ch1 右声道更响，正值表示 Ch0 左声道更响）。
+    pub fn ild_l_minus_r_db(&self) -> f64 {
+        self.rms_l_dbfs() - self.rms_r_dbfs()
+    }
+
+    pub fn active_yaw_deg(&self) -> f32 {
+        f32::from_bits(self.active_yaw_deg_bits.load(Ordering::Relaxed))
     }
 
     pub fn avg_callback_us(&self) -> u64 {
@@ -802,6 +841,14 @@ pub struct RealtimeCallback {
     fifo_r: Vec<f32>,
     fifo_read: usize,
     fifo_len: usize,
+    /// 单声道 440 Hz 物理声道自检纯音状态（零堆分配）。
+    ping_remaining: usize,
+    ping_total: usize,
+    ping_channel: u8,
+    ping_phase: f64,
+    /// 输出端 L/R 滑动平均功率（~120 ms 时间常数）。
+    ema_pow_l: f32,
+    ema_pow_r: f32,
     stats: Arc<RealtimeStats>,
 }
 
@@ -903,6 +950,12 @@ impl RealtimeCallback {
             fifo_r: vec![0.0; block],
             fifo_read: 0,
             fifo_len: 0,
+            ping_remaining: 0,
+            ping_total: 0,
+            ping_channel: 0,
+            ping_phase: 0.0,
+            ema_pow_l: 0.0,
+            ema_pow_r: 0.0,
             stats,
         }
     }
@@ -914,6 +967,7 @@ impl RealtimeCallback {
         if channels == 0 || out.is_empty() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let t0 = Instant::now();
         let n_frames = out.len() / channels;
 
@@ -1076,12 +1130,76 @@ impl RealtimeCallback {
             written = n_frames;
         }
 
+        let ping_cmd = self.controls.take_channel_ping();
+        if ping_cmd == 1 || ping_cmd == 2 {
+            self.ping_channel = (ping_cmd - 1) as u8;
+            self.ping_total = (0.45 * self.output_fs).round().max(64.0) as usize;
+            self.ping_remaining = self.ping_total;
+            self.ping_phase = 0.0;
+        }
+
+        // 若触发了物理声道自检纯音（Ping L / Ping R），直接在最终驱动缓冲上覆写严格单声道 440 Hz 纯音
+        // （另一声道严格置 0.0），彻底排除引擎算法影响，1 秒实锤下游声卡/耳机左右声道接线。
+        if self.ping_remaining > 0 && channels >= 2 {
+            let phase_inc = 2.0 * std::f64::consts::PI * 440.0 / self.output_fs.max(1.0);
+            let amp = 0.20f32; // ~ -14 dBFS
+            let fade_len = (0.015 * self.output_fs).round().max(16.0) as usize;
+            for i in 0..written {
+                if self.ping_remaining == 0 {
+                    break;
+                }
+                let done = self.ping_total.saturating_sub(self.ping_remaining);
+                let env_in = (done as f32 / fade_len as f32).min(1.0);
+                let env_out = (self.ping_remaining as f32 / fade_len as f32).min(1.0);
+                let s = (self.ping_phase.sin() as f32) * amp * env_in * env_out;
+                self.ping_phase += phase_inc;
+                if self.ping_phase > 2.0 * std::f64::consts::PI {
+                    self.ping_phase -= 2.0 * std::f64::consts::PI;
+                }
+                self.ping_remaining -= 1;
+                let base = i * channels;
+                if self.ping_channel == 0 {
+                    out[base] = s;
+                    out[base + 1] = 0.0;
+                } else {
+                    out[base] = 0.0;
+                    out[base + 1] = s;
+                }
+            }
+        }
+
+        // 统计最终交到 cpal 驱动的 Ch0(L) / Ch1(R) 滑动 RMS（严格零分配）
+        if channels >= 2 && written > 0 {
+            let (mut sum_l2, mut sum_r2) = (0.0f32, 0.0f32);
+            for i in 0..written {
+                let base = i * channels;
+                let l = out[base];
+                let r = out[base + 1];
+                sum_l2 += l * l;
+                sum_r2 += r * r;
+            }
+            let inv_n = 1.0 / written as f32;
+            let dt = written as f32 / self.output_fs.max(1.0) as f32;
+            let alpha = 1.0 - (-dt / 0.12).exp();
+            self.ema_pow_l += alpha * (sum_l2 * inv_n - self.ema_pow_l);
+            self.ema_pow_r += alpha * (sum_r2 * inv_n - self.ema_pow_r);
+            self.stats
+                .rms_l_bits
+                .store(self.ema_pow_l.max(0.0).sqrt().to_bits(), Ordering::Relaxed);
+            self.stats
+                .rms_r_bits
+                .store(self.ema_pow_r.max(0.0).sqrt().to_bits(), Ordering::Relaxed);
+        }
+
         self.stats.frames_written.fetch_add(written as u64, Ordering::Relaxed);
         self.stats.update_peak(local_peak);
         if local_clipped > 0 {
             self.stats.clipped_samples.fetch_add(local_clipped, Ordering::Relaxed);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let elapsed_us = t0.elapsed().as_micros() as u64;
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_us = 0u64;
         let budget_us = ((n_frames as f64 / self.output_fs) * 1e6).round().max(1.0) as u64;
         self.stats.last_callback_us.store(elapsed_us, Ordering::Relaxed);
         self.stats.last_budget_us.store(budget_us, Ordering::Relaxed);
@@ -1259,6 +1377,10 @@ impl RealtimeCallback {
         let audio_now_us = ((self.samples_rendered as f64) / self.fs * 1e6) as u64;
         let pose_now_us = self.clock_sync.map_audio_to_pose_us(audio_now_us);
         let q = self.tracker.sample_at(pose_now_us);
+        let (audio_yaw_deg, _, _) = q.to_ypr_deg();
+        self.stats
+            .active_yaw_deg_bits
+            .store((audio_yaw_deg as f32).to_bits(), Ordering::Relaxed);
 
         let mut slice_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
         for i in 0..n_src {
@@ -1582,7 +1704,7 @@ pub enum PoseDriver {
     External,
 }
 
-#[cfg(feature = "realtime")]
+#[cfg(all(feature = "realtime", not(target_arch = "wasm32")))]
 pub mod cpal_out {
     //! `cpal` 音频设备后端（仅在 `--features realtime` 时编译）。
 
@@ -1779,8 +1901,35 @@ pub mod cpal_out {
                     )
                     .map_err(|e| format!("建立 U16 输出音频流失败: {e}"))?
             }
+            cpal::SampleFormat::I32 => {
+                let mut scratch = vec![0.0f32; 4096 * channels.max(1)];
+                device
+                    .build_output_stream(
+                        &stream_cfg,
+                        move |data: &mut [i32], _: &cpal::OutputCallbackInfo| {
+                            let step = scratch.len().max(channels.max(1));
+                            let mut off = 0usize;
+                            while off < data.len() {
+                                let n = (data.len() - off).min(step);
+                                cb.fill_interleaved(&mut scratch[..n], channels);
+                                for i in 0..n {
+                                    data[off + i] = (scratch[i].clamp(-1.0, 1.0) as f64
+                                        * 2_147_483_647.0)
+                                        .round()
+                                        as i32;
+                                }
+                                off += n;
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 I32 输出音频流失败: {e}"))?
+            }
             other => {
-                return Err(format!("不支持的设备采样格式: {other:?}（支持 F32 / I16 / U16）"));
+                return Err(format!(
+                    "不支持的设备采样格式: {other:?}（支持 F32 / I16 / U16 / I32）"
+                ));
             }
         };
 

@@ -321,6 +321,7 @@ fn worker_loop(
             .as_ref()
             .map(|ap| ap.load().q)
             .unwrap_or(Quat::IDENTITY);
+        #[cfg(not(target_arch = "wasm32"))]
         let t_rebuild = std::time::Instant::now();
         let build_res = if let Some(ref cache) = room_cache {
             MultiSourceEngine::new_with_cache_dsp_and_pose(
@@ -358,6 +359,7 @@ fn worker_loop(
                     crossfade_s,
                 });
                 swap_tx.publish(payload);
+                #[cfg(not(target_arch = "wasm32"))]
                 last_rebuild_us.store(t_rebuild.elapsed().as_micros() as u64, Ordering::Release);
                 rebuilds_completed.fetch_add(1, Ordering::Release);
                 set_err(&last_error, None);
@@ -377,7 +379,7 @@ fn set_err(slot: &Arc<Mutex<Option<String>>>, val: Option<String>) {
     }
 }
 
-#[cfg(feature = "realtime")]
+#[cfg(all(feature = "realtime", not(target_arch = "wasm32")))]
 pub mod live {
     //! 基于 `cpal` 的非阻塞实时播放会话 [`SpatialSession`]。
 
@@ -631,9 +633,35 @@ pub mod live {
                         )
                         .map_err(|e| format!("建立 U16 输出音频流失败: {e}"))?
                 }
+                cpal::SampleFormat::I32 => {
+                    // Linux ALSA / 部分 USB DAC 硬件输出格式支持（保持零堆分配）
+                    let mut scratch = vec![0.0f32; 4096 * channels.max(1)];
+                    device
+                        .build_output_stream(
+                            &stream_cfg,
+                            move |data: &mut [i32], _: &cpal::OutputCallbackInfo| {
+                                let step = scratch.len().max(channels.max(1));
+                                let mut off = 0usize;
+                                while off < data.len() {
+                                    let n = (data.len() - off).min(step);
+                                    cb.fill_interleaved(&mut scratch[..n], channels);
+                                    for i in 0..n {
+                                        data[off + i] = (scratch[i].clamp(-1.0, 1.0) as f64
+                                            * 2_147_483_647.0)
+                                            .round()
+                                            as i32;
+                                    }
+                                    off += n;
+                                }
+                            },
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| format!("建立 I32 输出音频流失败: {e}"))?
+                }
                 other => {
                     return Err(format!(
-                        "不支持的设备采样格式: {other:?}（支持 F32 / I16 / U16）"
+                        "不支持的设备采样格式: {other:?}（支持 F32 / I16 / U16 / I32）"
                     ));
                 }
             };
@@ -873,6 +901,11 @@ pub mod live {
         pub fn seek_sec(&self, sec: f64) {
             let sample = (sec.max(0.0) * self.engine_fs).round() as usize;
             self.controls.request_seek_sample(sample);
+        }
+
+        /// 触发一次 0.45 s 物理单声道 440 Hz 自检纯音（`right_channel = false` 仅 Ch0 左，`true` 仅 Ch1 右）。
+        pub fn trigger_channel_ping(&self, right_channel: bool) {
+            self.controls.trigger_channel_ping(right_channel);
         }
 
         /// 非阻塞提交新听点/声源场景，后台重建并以等功率交叉淡变无缝切换。

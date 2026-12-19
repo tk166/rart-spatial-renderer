@@ -9,6 +9,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -132,22 +133,58 @@ impl HeadTrackerBackend for Rp2040BinBackend {
     }
 }
 
-/// 列出 macOS USB CDC 候选串口（`/dev/cu.usbmodem*` 与 `/dev/cu.usbserial*`）。
+/// 按平台枚举 USB CDC 候选串口：
+/// - **macOS**（原样保持）：`/dev/cu.usbmodem*` 与 `/dev/cu.usbserial*`；
+/// - **Linux**：`/dev/ttyACM*` 与 `/dev/ttyUSB*`；
+/// - **Windows**：探测已存在的 `\\.\COM1..=\\.\COM32`；
+/// - **WASM**：返回空列表（浏览器需通过 WebSerial JS 桥接输入）。
 pub fn list_serial_candidates() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(rd) = fs::read_dir("/dev") {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("cu.usbmodem") || name.starts_with("cu.usbserial") {
-                v.push(e.path());
+    #[cfg(target_os = "macos")]
+    {
+        let mut v = Vec::new();
+        if let Ok(rd) = fs::read_dir("/dev") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("cu.usbmodem") || name.starts_with("cu.usbserial") {
+                    v.push(e.path());
+                }
             }
         }
+        v.sort();
+        v
     }
-    v.sort();
-    v
+    #[cfg(target_os = "linux")]
+    {
+        let mut v = Vec::new();
+        if let Ok(rd) = fs::read_dir("/dev") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("ttyACM") || name.starts_with("ttyUSB") {
+                    v.push(e.path());
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut v = Vec::new();
+        for idx in 1..=32u8 {
+            let p = PathBuf::from(format!(r"\\.\COM{idx}"));
+            if fs::metadata(&p).is_ok() {
+                v.push(p);
+            }
+        }
+        v
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
 }
 
-/// 将 macOS tty 设为 raw + 非阻塞 100 ms 读超时（`min 0 time 1`），避免在静默端口上永久挂死。
+/// 将串口 tty 设为 raw + 非阻塞 100 ms 读超时（`min 0 time 1`），避免在静默端口上永久挂死。
 fn configure_tty_raw_timeout(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -175,10 +212,64 @@ fn configure_tty_raw_timeout(path: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("stty")
+            .args([
+                "-F",
+                &path.to_string_lossy(),
+                "raw",
+                "-echo",
+                "-ixon",
+                "min",
+                "0",
+                "time",
+                "1",
+                "115200",
+            ])
+            .output()
+            .map_err(|e| format!("执行 Linux stty -F 失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Linux stty -F 配置 {} 失败: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 下可通过 `mode COMx BAUD=115200 PARITY=n DATA=8 STOP=1` 预配波特率（无需额外原生依赖）
+        let com_arg = path
+            .to_string_lossy()
+            .trim_start_matches(r"\\.\")
+            .to_string();
+        let out = Command::new("cmd")
+            .args([
+                "/C",
+                "mode",
+                &com_arg,
+                "BAUD=115200",
+                "PARITY=n",
+                "DATA=8",
+                "STOP=1",
+            ])
+            .output()
+            .map_err(|e| format!("执行 Windows mode 配置串口失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Windows mode 配置 {} 失败: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = path;
-        Err("当前串口后端仅支持 macOS（PLAN23 短期锁定 macOS）".into())
+        Err("当前目标平台不支持原生 USB 串口（WASM 请通过外部位姿桥接或 WebSerial 输入）".into())
     }
 }
 

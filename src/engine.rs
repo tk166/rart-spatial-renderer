@@ -23,8 +23,10 @@ use rart_core::pose::math::Quat;
 use rart_core::render::directivity::Directivity;
 use rart_core::render::graph::{EngineConfig, Tap};
 use rart_core::render::late::{LateField, LateTail};
-use rart_core::render::spatial::{SpatialConfig, SpatialRenderer};
-use rart_core::render::split::{SourceDspChain, SourceDspSpec};
+use rart_core::render::spatial::{
+    EarlySpatialMode, FoaBinauralDecoder, SpatialConfig, SpatialRenderer,
+};
+use rart_core::render::split::{CrossoverFilter, SourceDspChain, SourceDspSpec};
 use rart_core::room::absorption::{Absorber, N_BANDS, OCTAVE_CENTERS_HZ};
 use rart_core::hrtf::Map;
 
@@ -285,11 +287,8 @@ impl BinauralEngine {
             std::borrow::Cow::Borrowed(map)
         };
         let s_cfg = SpatialConfig {
-            block,
-            fs,
-            ir_update_deg: 2.0,
-            diffuse_coherence: 0.3,
             modal_drive: rart_core::render::graph::ModalDrive::Pressure,
+            ..SpatialConfig::for_current_target(block, fs)
         };
         let renderer = SpatialRenderer::new(&map_use, cfg, s_cfg);
 
@@ -440,9 +439,57 @@ impl RoomAcousticsCache {
 /// 3. **全场景共享一套 16 路正交 FDN 晚期混响与扩散场双耳卷积器**，同房间漫游切换时直接移交
 ///    FDN 延迟线、扩散卷积器与直达卷积器状态（零重置、零分配），仅对预热后的早期+模态支路长淡化；
 /// 4. 稳态、连续移动与头动热路径 [`Self::render_block_into`] / [`Self::render_split_into`] **严格零堆分配**。
+/// 多声源渲染档位配置（将原生桌面高精路径与 WASM 性能优化项 `1(2)+1(3)` 明确解耦）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderProfile {
+    /// 早期反射空间化模式：
+    /// - 原生默认 `PerReflectionHrtf`（macOS 原样不变）；
+    /// - WASM 默认 `FoAmbisonics`（优化项 `1(3)`：所有声源早反合流至全场唯一 4 通道 FOA 解码器）。
+    pub early_mode: EarlySpatialMode,
+    /// 优化项 `1(2)`：对 `Lr4LowPass(fc <= 160 Hz)` 的超低声源自动切入零 FFT Woodworth ITD 快路径。
+    pub sub_fast_path: bool,
+}
+
+impl RenderProfile {
+    /// 原生桌面全精度档位（macOS / Linux / Windows 默认，与既有实现逐位一致）。
+    pub const fn native_full() -> Self {
+        Self {
+            early_mode: EarlySpatialMode::PerReflectionHrtf,
+            sub_fast_path: false,
+        }
+    }
+
+    /// 浏览器 WASM 轻量化档位（同时开启优化项 `1(2)` 超低快路径与 `1(3)` FOA 早反合流）。
+    pub const fn wasm_optimized() -> Self {
+        Self {
+            early_mode: EarlySpatialMode::FoAmbisonics,
+            sub_fast_path: true,
+        }
+    }
+
+    /// 按编译目标平台自动选择默认档位（macOS/Linux/Windows 保持原生全精度，WASM 自动开启 `1(2)+1(3)`）。
+    pub const fn for_current_target() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::wasm_optimized()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::native_full()
+        }
+    }
+}
+
+impl Default for RenderProfile {
+    fn default() -> Self {
+        Self::for_current_target()
+    }
+}
+
 pub struct MultiSourceEngine {
     pub fs: f64,
     pub block: usize,
+    pub profile: RenderProfile,
     room_id_hash: u64,
     sources: Vec<SpatialRenderer>,
     source_gains: Vec<f64>,
@@ -459,6 +506,12 @@ pub struct MultiSourceEngine {
     diffuse_l: rart_core::hrtf::conv::Convolver,
     diffuse_r: rart_core::hrtf::conv::Convolver,
     diffuse_coherence: f64,
+    /// 优化项 `1(3)`：当 `profile.early_mode == FoAmbisonics` 时全场共享一套 4 通道 FOA 双耳解码器。
+    shared_foa: Option<FoaBinauralDecoder>,
+    foa_w: Vec<f32>,
+    foa_y: Vec<f32>,
+    foa_z: Vec<f32>,
+    foa_x: Vec<f32>,
     /// 各声源的建引擎诊断
     pub diag: Vec<Diag>,
     /// 共享房间 FDN 的 6 带 T60（秒）
@@ -588,6 +641,34 @@ impl MultiSourceEngine {
         source_dirs: &[(&Directivity, [f64; 3])],
         source_dsp_specs: &[SourceDspSpec],
         initial_pose: Quat,
+    ) -> Result<Self, String> {
+        Self::new_with_cache_dsp_pose_and_profile(
+            bundle,
+            cache,
+            scene,
+            map,
+            fs,
+            block,
+            source_dirs,
+            source_dsp_specs,
+            initial_pose,
+            RenderProfile::for_current_target(),
+        )
+    }
+
+    /// 显式指定 [`RenderProfile`]（例如桌面测试对比 `wasm_optimized()` 的 `1(2)+1(3)` 加速效果）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cache_dsp_pose_and_profile(
+        bundle: &Bundle,
+        cache: &RoomAcousticsCache,
+        scene: &Scene,
+        map: &Map,
+        fs: f64,
+        block: usize,
+        source_dirs: &[(&Directivity, [f64; 3])],
+        source_dsp_specs: &[SourceDspSpec],
+        initial_pose: Quat,
+        profile: RenderProfile,
     ) -> Result<Self, String> {
         scene.validate()?;
         if scene.sources.is_empty() {
@@ -744,12 +825,16 @@ impl MultiSourceEngine {
                 tail: None,
                 late_transition: None,
             };
+            let is_sub_lpf = profile.sub_fast_path
+                && matches!(dsp_spec.crossover, CrossoverFilter::Lr4LowPass(fc) if fc <= 160.0);
             let s_cfg = SpatialConfig {
                 block,
                 fs,
                 ir_update_deg: 2.0,
                 diffuse_coherence: 0.3,
                 modal_drive: rart_core::render::graph::ModalDrive::Pressure,
+                early_mode: profile.early_mode,
+                sub_fast_path: is_sub_lpf,
             };
             sources.push(SpatialRenderer::new_with_initial_pose(
                 &map_use,
@@ -839,10 +924,14 @@ impl MultiSourceEngine {
         );
         let diffuse_l = rart_core::hrtf::conv::Convolver::new(block, &il);
         let diffuse_r = rart_core::hrtf::conv::Convolver::new(block, &ir);
+        let use_shared_foa = profile.early_mode == EarlySpatialMode::FoAmbisonics;
+        let shared_foa = use_shared_foa.then(|| FoaBinauralDecoder::new(&map_use, block));
+        let foa_len = if use_shared_foa { block } else { 0 };
 
         Ok(Self {
             fs,
             block,
+            profile,
             room_id_hash: cache.room_id_hash,
             sources,
             source_gains,
@@ -857,6 +946,11 @@ impl MultiSourceEngine {
             diffuse_l,
             diffuse_r,
             diffuse_coherence: 0.3,
+            shared_foa,
+            foa_w: vec![0.0f32; foa_len],
+            foa_y: vec![0.0f32; foa_len],
+            foa_z: vec![0.0f32; foa_len],
+            foa_x: vec![0.0f32; foa_len],
             diag,
             shared_t60,
             dsp_buf: vec![0.0f32; block],
@@ -959,6 +1053,13 @@ impl MultiSourceEngine {
         src_out_l.fill(0.0);
         src_out_r.fill(0.0);
         self.late_mix.fill(0.0);
+        let use_shared_foa = self.shared_foa.is_some();
+        if use_shared_foa {
+            self.foa_w.fill(0.0);
+            self.foa_y.fill(0.0);
+            self.foa_z.fill(0.0);
+            self.foa_x.fill(0.0);
+        }
 
         for (si, x) in inputs.iter().enumerate() {
             let sig: &[f32] = if self.source_dsp[si].is_bypass() {
@@ -967,16 +1068,50 @@ impl MultiSourceEngine {
                 self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
                 &self.dsp_buf
             };
-            self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+            if use_shared_foa {
+                self.src_l.fill(0.0);
+                self.src_r.fill(0.0);
+                self.sources[si].process_split_add_into_ext(
+                    sig,
+                    q,
+                    Some((src_out_l, src_out_r)),
+                    Some((&mut self.src_l, &mut self.src_r)),
+                    Some((
+                        &mut self.foa_w,
+                        &mut self.foa_y,
+                        &mut self.foa_z,
+                        &mut self.foa_x,
+                    )),
+                );
+                for k in 0..n {
+                    src_out_l[k] += self.src_l[k];
+                    src_out_r[k] += self.src_r[k];
+                }
+            } else {
+                self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+                for k in 0..n {
+                    src_out_l[k] += self.src_l[k];
+                    src_out_r[k] += self.src_r[k];
+                }
+            }
             let g = self.source_gains[si];
             for k in 0..n {
-                src_out_l[k] += self.src_l[k];
-                src_out_r[k] += self.src_r[k];
                 let v = sig[k];
                 if v.is_finite() {
                     self.late_mix[k] += g * v as f64;
                 }
             }
+        }
+        if let Some(dec) = self.shared_foa.as_mut() {
+            dec.process_world_foa_add_into(
+                &self.foa_w,
+                &self.foa_y,
+                &self.foa_z,
+                &self.foa_x,
+                q,
+                src_out_l,
+                src_out_r,
+            );
         }
         self.render_shared_late_add_into(fdn_l, fdn_r);
     }
@@ -993,6 +1128,13 @@ impl MultiSourceEngine {
         assert_eq!(inputs.len(), self.sources.len(), "输入路数必须等于声源数");
         out_l.fill(0.0);
         out_r.fill(0.0);
+        let use_shared_foa = self.shared_foa.is_some();
+        if use_shared_foa {
+            self.foa_w.fill(0.0);
+            self.foa_y.fill(0.0);
+            self.foa_z.fill(0.0);
+            self.foa_x.fill(0.0);
+        }
         for (si, x) in inputs.iter().enumerate() {
             let sig: &[f32] = if self.source_dsp[si].is_bypass() {
                 x
@@ -1000,11 +1142,43 @@ impl MultiSourceEngine {
                 self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
                 &self.dsp_buf
             };
-            self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
-            for k in 0..n {
-                out_l[k] += self.src_l[k];
-                out_r[k] += self.src_r[k];
+            if use_shared_foa {
+                self.src_l.fill(0.0);
+                self.src_r.fill(0.0);
+                self.sources[si].process_split_add_into_ext(
+                    sig,
+                    q,
+                    Some((out_l, out_r)),
+                    Some((&mut self.src_l, &mut self.src_r)),
+                    Some((
+                        &mut self.foa_w,
+                        &mut self.foa_y,
+                        &mut self.foa_z,
+                        &mut self.foa_x,
+                    )),
+                );
+                for k in 0..n {
+                    out_l[k] += self.src_l[k];
+                    out_r[k] += self.src_r[k];
+                }
+            } else {
+                self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+                for k in 0..n {
+                    out_l[k] += self.src_l[k];
+                    out_r[k] += self.src_r[k];
+                }
             }
+        }
+        if let Some(dec) = self.shared_foa.as_mut() {
+            dec.process_world_foa_add_into(
+                &self.foa_w,
+                &self.foa_y,
+                &self.foa_z,
+                &self.foa_x,
+                q,
+                out_l,
+                out_r,
+            );
         }
     }
 
@@ -1032,6 +1206,13 @@ impl MultiSourceEngine {
         early_l.fill(0.0);
         early_r.fill(0.0);
         self.late_mix.fill(0.0);
+        let use_shared_foa = self.shared_foa.is_some();
+        if use_shared_foa {
+            self.foa_w.fill(0.0);
+            self.foa_y.fill(0.0);
+            self.foa_z.fill(0.0);
+            self.foa_x.fill(0.0);
+        }
 
         for (si, x) in inputs.iter().enumerate() {
             assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
@@ -1041,12 +1222,27 @@ impl MultiSourceEngine {
                 self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
                 &self.dsp_buf
             };
-            self.sources[si].process_split_add_into(
-                sig,
-                q,
-                Some((cont_l, cont_r)),
-                Some((early_l, early_r)),
-            );
+            if use_shared_foa {
+                self.sources[si].process_split_add_into_ext(
+                    sig,
+                    q,
+                    Some((cont_l, cont_r)),
+                    Some((early_l, early_r)),
+                    Some((
+                        &mut self.foa_w,
+                        &mut self.foa_y,
+                        &mut self.foa_z,
+                        &mut self.foa_x,
+                    )),
+                );
+            } else {
+                self.sources[si].process_split_add_into(
+                    sig,
+                    q,
+                    Some((cont_l, cont_r)),
+                    Some((early_l, early_r)),
+                );
+            }
             let g = self.source_gains[si];
             for k in 0..n {
                 let v = sig[k];
@@ -1056,6 +1252,17 @@ impl MultiSourceEngine {
             }
         }
 
+        if let Some(dec) = self.shared_foa.as_mut() {
+            dec.process_world_foa_add_into(
+                &self.foa_w,
+                &self.foa_y,
+                &self.foa_z,
+                &self.foa_x,
+                q,
+                early_l,
+                early_r,
+            );
+        }
         self.render_shared_late_add_into(cont_l, cont_r);
     }
 
@@ -1075,6 +1282,13 @@ impl MultiSourceEngine {
 
         out_l.fill(0.0);
         out_r.fill(0.0);
+        let use_shared_foa = self.shared_foa.is_some();
+        if use_shared_foa {
+            self.foa_w.fill(0.0);
+            self.foa_y.fill(0.0);
+            self.foa_z.fill(0.0);
+            self.foa_x.fill(0.0);
+        }
         for (si, x) in inputs.iter().enumerate() {
             assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
             let sig: &[f32] = if self.source_dsp[si].is_bypass() {
@@ -1083,7 +1297,33 @@ impl MultiSourceEngine {
                 self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
                 &self.dsp_buf
             };
-            self.sources[si].process_split_add_into(sig, q, None, Some((out_l, out_r)));
+            if use_shared_foa {
+                self.sources[si].process_split_add_into_ext(
+                    sig,
+                    q,
+                    None,
+                    Some((out_l, out_r)),
+                    Some((
+                        &mut self.foa_w,
+                        &mut self.foa_y,
+                        &mut self.foa_z,
+                        &mut self.foa_x,
+                    )),
+                );
+            } else {
+                self.sources[si].process_split_add_into(sig, q, None, Some((out_l, out_r)));
+            }
+        }
+        if let Some(dec) = self.shared_foa.as_mut() {
+            dec.process_world_foa_add_into(
+                &self.foa_w,
+                &self.foa_y,
+                &self.foa_z,
+                &self.foa_x,
+                q,
+                out_l,
+                out_r,
+            );
         }
     }
 
@@ -1128,6 +1368,13 @@ impl MultiSourceEngine {
         out_l.fill(0.0);
         out_r.fill(0.0);
         self.late_mix.fill(0.0);
+        let use_shared_foa = self.shared_foa.is_some();
+        if use_shared_foa {
+            self.foa_w.fill(0.0);
+            self.foa_y.fill(0.0);
+            self.foa_z.fill(0.0);
+            self.foa_x.fill(0.0);
+        }
 
         for (si, x) in inputs.iter().enumerate() {
             assert_eq!(x.len(), n, "第 {si} 路声源输入块长必须等于 block");
@@ -1137,11 +1384,34 @@ impl MultiSourceEngine {
                 self.source_dsp[si].process_f32_into(x, &mut self.dsp_buf);
                 &self.dsp_buf
             };
-            self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+            if use_shared_foa {
+                self.src_l.fill(0.0);
+                self.src_r.fill(0.0);
+                self.sources[si].process_split_add_into_ext(
+                    sig,
+                    q,
+                    Some((out_l, out_r)),
+                    Some((&mut self.src_l, &mut self.src_r)),
+                    Some((
+                        &mut self.foa_w,
+                        &mut self.foa_y,
+                        &mut self.foa_z,
+                        &mut self.foa_x,
+                    )),
+                );
+                for k in 0..n {
+                    out_l[k] += self.src_l[k];
+                    out_r[k] += self.src_r[k];
+                }
+            } else {
+                self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
+                for k in 0..n {
+                    out_l[k] += self.src_l[k];
+                    out_r[k] += self.src_r[k];
+                }
+            }
             let g = self.source_gains[si];
             for k in 0..n {
-                out_l[k] += self.src_l[k];
-                out_r[k] += self.src_r[k];
                 let v = sig[k];
                 if v.is_finite() {
                     self.late_mix[k] += g * v as f64;
@@ -1149,6 +1419,17 @@ impl MultiSourceEngine {
             }
         }
 
+        if let Some(dec) = self.shared_foa.as_mut() {
+            dec.process_world_foa_add_into(
+                &self.foa_w,
+                &self.foa_y,
+                &self.foa_z,
+                &self.foa_x,
+                q,
+                out_l,
+                out_r,
+            );
+        }
         self.render_shared_late_add_into(out_l, out_r);
     }
 
