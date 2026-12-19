@@ -486,6 +486,22 @@ impl Default for RenderProfile {
     }
 }
 
+/// 序列化友好的单条早期反射抽头（供 Web Worker 离线射线追踪后跨线程传送给 AudioWorklet）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EarlyTapDto {
+    pub delay_s: f64,
+    pub gain: [f64; N_BANDS],
+    pub direction: [f64; 3],
+}
+
+/// 漫游听点平移后的轻量早期反射快照（不含 FDN/HRTF/FFT 资产，仅 ~3-5 KB）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EarlyMoveSnapshot {
+    pub n_sources: usize,
+    pub sources_early: Vec<Vec<EarlyTapDto>>,
+    pub shared_tail_level_sq: [f64; N_BANDS],
+}
+
 pub struct MultiSourceEngine {
     pub fs: f64,
     pub block: usize,
@@ -498,6 +514,10 @@ pub struct MultiSourceEngine {
     source_dirs: Vec<Directivity>,
     /// 各声源前端零分配 Biquad IIR 链（LR4 分频 / PEQ / 声程对齐延迟）
     source_dsp: Vec<SourceDspChain>,
+    /// 各声源前端 DSP 6 带功率权重（用于轻量化漫游早反能量守恒）
+    source_dsp_band_pow: Vec<[f64; N_BANDS]>,
+    /// 扣除一阶早反前的共享晚场能量基线（已乘 `diffuse_power_ratio`）
+    shared_tail_base_level_sq: [f64; N_BANDS],
     m_air: [f64; N_BANDS],
     shared_tail: LateTail,
     shared_fdn: rart_core::render::late::FdnLate,
@@ -707,6 +727,7 @@ impl MultiSourceEngine {
         let mut source_aims = Vec::with_capacity(scene.sources.len());
         let mut owned_dirs = Vec::with_capacity(scene.sources.len());
         let mut source_dsp = Vec::with_capacity(scene.sources.len());
+        let mut source_dsp_band_pow = Vec::with_capacity(scene.sources.len());
         let mut diag = Vec::with_capacity(scene.sources.len());
         let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
         let mut total_band_pow = [0.0f64; N_BANDS];
@@ -723,6 +744,7 @@ impl MultiSourceEngine {
             let dsp_band_pow: [f64; N_BANDS] = std::array::from_fn(|b| {
                 dsp_spec.magnitude_sq_at(OCTAVE_CENTERS_HZ[b], fs)
             });
+            source_dsp_band_pow.push(dsp_band_pow);
             source_dsp.push(SourceDspChain::new(&dsp_spec, fs));
             let gain = 10f64.powf(src.gain_db / 20.0);
             let g2 = gain * gain;
@@ -876,6 +898,7 @@ impl MultiSourceEngine {
             };
             shared_tail.level_sq[b] *= avg_dp;
         }
+        let shared_tail_base_level_sq = shared_tail.level_sq;
         let avg_unit_early_spec_sq: [f64; N_BANDS] = std::array::from_fn(|b| {
             let denom = if total_band_pow[b] > 1e-18 {
                 total_band_pow[b]
@@ -939,6 +962,8 @@ impl MultiSourceEngine {
             source_aims,
             source_dirs: owned_dirs,
             source_dsp,
+            source_dsp_band_pow,
+            shared_tail_base_level_sq,
             m_air,
             shared_tail,
             shared_fdn,
@@ -972,6 +997,115 @@ impl MultiSourceEngine {
     /// 累计所有声源方向性 HRIR 刷新次数（供 `RealtimeStats` 遥测）。
     pub fn ir_updates(&self) -> u64 {
         self.sources.iter().map(|s| s.ir_updates).sum()
+    }
+
+    /// 是否存在任一声源正在执行原位早期反射交叉淡化。
+    #[inline]
+    pub fn is_early_fading(&self) -> bool {
+        self.sources.iter().any(|s| s.is_early_fading())
+    }
+
+    /// 离线/后台线程纯几何计算漫游新听点的早期反射快照（零 FDN/HRTF/FFT 分配，供 Web Worker 异步推送）。
+    pub fn compute_early_move_snapshot(
+        &self,
+        cache: &RoomAcousticsCache,
+        listener: [f64; 3],
+    ) -> EarlyMoveSnapshot {
+        let c = cache.c;
+        let m_air = cache.m_air;
+        let mut sources_early = Vec::with_capacity(self.sources.len());
+        let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
+        let mut total_band_pow = [0.0f64; N_BANDS];
+
+        for si in 0..self.sources.len() {
+            let src_pos = self.source_positions[si];
+            let gain = self.source_gains[si];
+            let g2 = gain * gain;
+            let dsp_bp = self.source_dsp_band_pow[si];
+            for b in 0..N_BANDS {
+                total_band_pow[b] += g2 * dsp_bp[b];
+            }
+            let r = dist(src_pos, listener);
+            let direct_delay_s = r / c;
+            let dir = &self.source_dirs[si];
+            let aim = self.source_aims[si];
+
+            let taps = early::first_order(
+                &cache.mesh,
+                &cache.groups,
+                src_pos,
+                listener,
+                &EarlyOpts { c, ..EarlyOpts::default() },
+            );
+            let mut dto_list = Vec::with_capacity(taps.len());
+            for t in &taps {
+                let refl = cache.absorber.reflect(t);
+                let g_emit = dir.gain(unit(sub(t.point, src_pos)), aim);
+                let path_len = (t.d1 + t.d2).max(1e-6);
+                let mut amp = refl.specular;
+                for b in 0..N_BANDS {
+                    amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
+                }
+                let tap = tap_from_early(t, amp, listener, direct_delay_s);
+                if gain > 1e-12 {
+                    let inv_g = 1.0 / gain;
+                    for b in 0..N_BANDS {
+                        let ug = tap.gain[b] * inv_g;
+                        unit_early_spec_sq_sum[b] += ug * ug * g2 * dsp_bp[b];
+                    }
+                }
+                dto_list.push(EarlyTapDto {
+                    delay_s: tap.delay_s,
+                    gain: tap.gain,
+                    direction: tap.direction,
+                });
+            }
+            sources_early.push(dto_list);
+        }
+
+        let n_src = self.sources.len().max(1) as f64;
+        let avg_unit_early_spec_sq: [f64; N_BANDS] = std::array::from_fn(|b| {
+            let denom = if total_band_pow[b] > 1e-18 {
+                total_band_pow[b]
+            } else {
+                n_src
+            };
+            unit_early_spec_sq_sum[b] / denom
+        });
+        let (conserved_level_sq, _) = rart_core::render::late::conserve_first_order(
+            self.shared_tail_base_level_sq,
+            avg_unit_early_spec_sq,
+        );
+        EarlyMoveSnapshot {
+            n_sources: self.sources.len(),
+            sources_early,
+            shared_tail_level_sq: conserved_level_sq,
+        }
+    }
+
+    /// 实时音频线程超轻量原位应用早期反射快照（零射线追踪、零 FDN/HRTF/FFT 分配，耗时 < 20 µs）。
+    /// 仅在 `wasm_optimized`（`FoAmbisonics` + `sub_fast_path`）下启用，成功返回 `true`。
+    pub fn apply_early_move_snapshot(
+        &mut self,
+        snap: &EarlyMoveSnapshot,
+        crossfade_s: f64,
+    ) -> bool {
+        if snap.n_sources != self.sources.len() || snap.sources_early.len() != self.sources.len() {
+            return false;
+        }
+        let fade_len = ((crossfade_s * self.fs).round() as usize).max(self.block);
+        for (si, dto_list) in snap.sources_early.iter().enumerate() {
+            let taps: Vec<Tap> = dto_list
+                .iter()
+                .map(|d| Tap::pressure_dir(d.delay_s, 1.0, d.gain, d.direction, "early"))
+                .collect();
+            if !self.sources[si].swap_early_taps_crossfade(taps, fade_len) {
+                return false;
+            }
+        }
+        self.shared_tail.level_sq = snap.shared_tail_level_sq;
+        self.shared_fdn.set_tail(&self.shared_tail);
+        true
     }
 
     /// **严格零堆分配**逐块连续更新直达声（Layer 1：距离 `1/r` + 空气吸收 + 指向性 + 世界到达方向）。

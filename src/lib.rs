@@ -30,8 +30,8 @@ pub use calibration::{
     PitchAxisResult, StationaryCalibrator,
 };
 pub use engine::{
-    align_band_t60, align_bands, BinauralEngine, Diag, MultiSourceEngine, RenderProfile,
-    RoomAcousticsCache,
+    align_band_t60, align_bands, BinauralEngine, Diag, EarlyMoveSnapshot, EarlyTapDto,
+    MultiSourceEngine, RenderProfile, RoomAcousticsCache,
 };
 pub use imu_serial::{
     autodetect_rp2040_port, list_serial_candidates, open_backend, JsonlStdinBackend,
