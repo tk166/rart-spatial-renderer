@@ -880,3 +880,98 @@ Freq,On Axis,Listening Window,Early Reflections,Sound Power,ERDI,SPDI
         );
     }
 }
+
+/// 审查修复 #1 + #3 端到端门禁：
+/// 1. 空间分离双声源（偏轴 3 m 距离差）必须严格保留真实相对到达时间差（Haas 时差 ≈ 8.75 ms），不得同时在 t=0 到达；
+/// 2. 共享 FDN 在同相与反相（L = −R）双声源激励下均按功率非相干叠加（+3 dB，反相不抵消）。
+#[test]
+fn multi_source_preserves_haas_relative_delay_and_incoherent_fdn() {
+    use rart_spatial::MultiSourceEngine;
+
+    let mut b = box_bundle();
+    b.materials.materials.get_mut("wall").unwrap().absorption = vec![0.95; 6];
+    let map = hrtf();
+    let fs: f64 = 48000.0;
+    let block = 128usize;
+
+    // 源 A 距听者 1.0 m，源 B 距听者 4.0 m -> 物理到达时间差 = 3.0 / 343 ≈ 8.75 ms (420 样本)
+    let scene = Scene {
+        listener: [1.0, 1.5, 1.25],
+        sources: vec![
+            rart_spatial::Source { name: "near".into(), pos: [2.0, 1.5, 1.25], gain_db: 0.0 },
+            rart_spatial::Source { name: "far".into(), pos: [5.0, 1.5, 1.25], gain_db: 0.0 },
+        ],
+    };
+    let mut eng = MultiSourceEngine::new(&b, &scene, &map, fs, block).unwrap();
+
+    // 分别单独冲激源 0 与源 1，测量各自直达峰到达样本索引
+    let run_peak = |eng: &mut MultiSourceEngine, ch: usize| -> usize {
+        let mut imp0 = vec![0.0f32; block * 12];
+        let mut imp1 = vec![0.0f32; block * 12];
+        if ch == 0 { imp0[0] = 1.0; } else { imp1[0] = 1.0; }
+        let mut l_all = Vec::new();
+        let mut ol = vec![0.0f32; block];
+        let mut or = vec![0.0f32; block];
+        for blk in 0..12 {
+            let s0 = &imp0[blk * block..(blk + 1) * block];
+            let s1 = &imp1[blk * block..(blk + 1) * block];
+            eng.render_block_into(&[s0, s1], Quat::IDENTITY, &mut ol, &mut or);
+            l_all.extend_from_slice(&ol);
+        }
+        l_all.iter().enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i)
+            .unwrap()
+    };
+    let p_near = run_peak(&mut eng, 0);
+    let mut eng2 = MultiSourceEngine::new(&b, &scene, &map, fs, block).unwrap();
+    let p_far = run_peak(&mut eng2, 1);
+    let delta_smp = p_far as isize - p_near as isize;
+    let expected_smp = (3.0 / 343.0 * fs).round() as isize;
+    println!("Haas relative delay: near={p_near}, far={p_far}, delta={delta_smp} smp (expect ~{expected_smp} smp)");
+    assert!(
+        (delta_smp - expected_smp).abs() <= 8,
+        "多声源相对到达时间差未保留：delta={delta_smp} vs 理论 {expected_smp} 样本"
+    );
+
+    // 验证反相信号（L = −R）在共享 FDN 晚场中不抵消（高混响房间，取 100..250 ms 晚期窗）
+    let mut b_rev = box_bundle();
+    b_rev.materials.materials.get_mut("wall").unwrap().absorption = vec![0.12; 6];
+    let n_blks = 100;
+    let n_tot = n_blks * block;
+    let mut st = 0x1234_5678_9ABC_DEF0u64;
+    let sig: Vec<f32> = (0..n_tot).map(|k| {
+        if k < 1024 {
+            st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+            ((st.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+        } else { 0.0 }
+    }).collect();
+    let neg_sig: Vec<f32> = sig.iter().map(|&v| -v).collect();
+    let zeros = vec![0.0f32; n_tot];
+
+    let late_energy = |x0: &[f32], x1: &[f32]| -> f64 {
+        let mut e = MultiSourceEngine::new(&b_rev, &scene, &map, fs, block).unwrap();
+        let mut ol = vec![0.0f32; block];
+        let mut or = vec![0.0f32; block];
+        let mut acc = 0.0f64;
+        for blk in 0..n_blks {
+            let s0 = &x0[blk * block..(blk + 1) * block];
+            let s1 = &x1[blk * block..(blk + 1) * block];
+            e.render_block_into(&[s0, s1], Quat::IDENTITY, &mut ol, &mut or);
+            if blk >= 38 { // > 100 ms: 纯晚期 FDN 尾
+                for k in 0..block {
+                    acc += (ol[k] as f64).powi(2) + (or[k] as f64).powi(2);
+                }
+            }
+        }
+        acc
+    };
+    let e_one = late_energy(&sig, &zeros);
+    let e_in = late_energy(&sig, &sig);
+    let e_anti = late_energy(&sig, &neg_sig);
+    let db_in = 10.0 * (e_in / e_one).log10();
+    let db_anti = 10.0 * (e_anti / e_one).log10();
+    println!("Shared FDN late energy: inphase={db_in:+.2} dB, antiphase={db_anti:+.2} dB (expect ~+3.0 dB)");
+    assert!((db_in - 3.01).abs() < 1.2, "同相双源晚场能量偏离 +3 dB: {db_in:+.2} dB");
+    assert!((db_anti - 3.01).abs() < 1.2, "反相双源晚场抵消异常: {db_anti:+.2} dB");
+}

@@ -155,11 +155,15 @@ impl BinauralEngine {
         let late_field = LateField::with_air(volume, surface, &areas, &absorber, air);
 
         // ── ③ 直达（声压参考口径 p_1m = 1 + 空气吸收幅度衰减 exp(-0.5·m_b·r)）
+        // 审查修复 #2：若产物包含低频 FEM 模态（ModalPath 天然携带绝对传播时间 r/c），则高频几何支
+        // 不扣 r/c（t_ref = 0.0），保证高低频在分频点 f_x 处位于同一物理时间轴、相位严格 90° 正交衔接；
+        // 无模态时扣掉 r/c（t_ref = r/c）以维持零算法延迟。
         let r = dist(src.pos, dst);
         let direct_delay_s = r / c;
+        let t_ref_single = if bundle.fem_modes.is_some() { 0.0 } else { direct_delay_s };
         // ⭐ 指向性按「声源 → 听点」发射方向取；HRTF 到达方向按「听点 → 声源」取
         let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
-        let direct = Tap::pressure_dir(0.0, r,
+        let direct = Tap::pressure_dir((direct_delay_s - t_ref_single).max(0.0), r,
             std::array::from_fn(|b| gain * g_direct[b] * (-0.5 * m_air[b] * r).exp()),
             unit(sub(src.pos, dst)), "direct");
 
@@ -176,7 +180,7 @@ impl BinauralEngine {
             for b in 0..6 {
                 amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
             }
-            early_out.push(tap_from_early(t, amp, dst, direct_delay_s));
+            early_out.push(tap_from_early(t, amp, dst, t_ref_single));
         }
 
         // ── ⑤ 晚期：T60 用**统一口径**并按频率对齐到标准 6 带槽位（`S0-C / S1-B / PLAN22_6 R-5`）
@@ -297,7 +301,7 @@ impl BinauralEngine {
             diag: Diag {
                 n_early: early_out.len(),
                 n_groups: groups.len(),
-                direct_delay_ms: r / 343.0 * 1e3,
+                direct_delay_ms: r / c * 1e3,
                 t60_sabine: late_field.t60,
                 material_names: names,
                 room_volume_m3: volume,
@@ -518,6 +522,8 @@ pub struct MultiSourceEngine {
     source_dsp_band_pow: Vec<[f64; N_BANDS]>,
     /// 扣除一阶早反前的共享晚场能量基线（已乘 `diffuse_power_ratio`）
     shared_tail_base_level_sq: [f64; N_BANDS],
+    c_sound: f64,
+    has_fem_modes: bool,
     m_air: [f64; N_BANDS],
     shared_tail: LateTail,
     shared_fdn: rart_core::render::late::FdnLate,
@@ -540,7 +546,8 @@ pub struct MultiSourceEngine {
     dsp_buf: Vec<f32>,
     src_l: Vec<f32>,
     src_r: Vec<f32>,
-    late_mix: Vec<f64>,
+    /// 各声源独立的 FDN 注入缓冲（正交非相干多源注入，严格零堆分配）
+    late_src_bufs: Vec<Vec<f64>>,
     late_chans: Vec<Vec<f64>>,
     late_in_l: Vec<f32>,
     late_in_r: Vec<f32>,
@@ -735,6 +742,22 @@ impl MultiSourceEngine {
         let mut simple_diff_pow_sum = [0.0f64; N_BANDS];
         let mut shared_fx: Option<f64> = None;
 
+        // 审查修复 #1 + #2：多声源统一全局参考时间零点 t_ref：
+        // - 若产物含 FEM 模态（ModalPath 天然携带绝对飞行时间 r_k/c），则 t_ref = 0.0 保留全物理时间轴；
+        // - 否则 t_ref = min_k(r_k / c)，既消除公共无用延迟，又严格保留各音箱之间的真实到达时间差（Haas 效应）
+        //   以及 PA 线阵/低音炮的真实声程差，使低音炮 DSP 声程对齐延时方向完全正确。
+        let has_fem_modes = bundle.fem_modes.is_some();
+        let t_ref = if has_fem_modes {
+            0.0
+        } else {
+            scene
+                .sources
+                .iter()
+                .map(|s| dist(s.pos, dst) / c)
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0)
+        };
+
         for (si, src) in scene.sources.iter().enumerate() {
             let (dir, aim) = source_dirs[si];
             let dsp_spec = source_dsp_specs
@@ -775,9 +798,10 @@ impl MultiSourceEngine {
 
             let r = dist(src.pos, dst);
             let direct_delay_s = r / c;
+            let rel_direct_delay_s = (direct_delay_s - t_ref).max(0.0);
             let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
             let direct = Tap::pressure_dir(
-                0.0,
+                rel_direct_delay_s,
                 r,
                 std::array::from_fn(|b| gain * g_direct[b] * (-0.5 * m_air[b] * r).exp()),
                 unit(sub(src.pos, dst)),
@@ -800,7 +824,7 @@ impl MultiSourceEngine {
                 for b in 0..N_BANDS {
                     amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
                 }
-                let tap = tap_from_early(t, amp, dst, direct_delay_s);
+                let tap = tap_from_early(t, amp, dst, t_ref);
                 if gain > 1e-12 {
                     let inv_g = 1.0 / gain;
                     for b in 0..N_BANDS {
@@ -858,12 +882,16 @@ impl MultiSourceEngine {
                 early_mode: profile.early_mode,
                 sub_fast_path: is_sub_lpf,
             };
-            sources.push(SpatialRenderer::new_with_initial_pose(
+            let mut renderer = SpatialRenderer::new_with_initial_pose(
                 &map_use,
                 cfg,
                 s_cfg,
                 initial_pose,
-            ));
+            );
+            // 预热早反与相对直达延迟环容量（220 ms 覆盖 ~75 m 厅堂相对飞行时间与一阶反射），
+            // 确保后续 WASD 漫游在线更新相对延迟与早反快照时稳态零堆分配
+            renderer.reserve_early_pool(48, 0.22);
+            sources.push(renderer);
             diag.push(Diag {
                 n_early: early_out.len(),
                 n_groups: cache.groups.len(),
@@ -964,6 +992,8 @@ impl MultiSourceEngine {
             source_dsp,
             source_dsp_band_pow,
             shared_tail_base_level_sq,
+            c_sound: c,
+            has_fem_modes,
             m_air,
             shared_tail,
             shared_fdn,
@@ -981,7 +1011,7 @@ impl MultiSourceEngine {
             dsp_buf: vec![0.0f32; block],
             src_l: vec![0.0f32; block],
             src_r: vec![0.0f32; block],
-            late_mix: vec![0.0f64; block],
+            late_src_bufs: vec![vec![0.0f64; block]; scene.sources.len()],
             late_chans: vec![vec![0.0f64; block]; 2],
             late_in_l: vec![0.0f32; block],
             late_in_r: vec![0.0f32; block],
@@ -1017,6 +1047,16 @@ impl MultiSourceEngine {
         let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
         let mut total_band_pow = [0.0f64; N_BANDS];
 
+        let t_ref = if self.has_fem_modes {
+            0.0
+        } else {
+            self.source_positions
+                .iter()
+                .map(|&p| dist(p, listener) / c)
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0)
+        };
+
         for si in 0..self.sources.len() {
             let src_pos = self.source_positions[si];
             let gain = self.source_gains[si];
@@ -1025,8 +1065,6 @@ impl MultiSourceEngine {
             for b in 0..N_BANDS {
                 total_band_pow[b] += g2 * dsp_bp[b];
             }
-            let r = dist(src_pos, listener);
-            let direct_delay_s = r / c;
             let dir = &self.source_dirs[si];
             let aim = self.source_aims[si];
 
@@ -1046,7 +1084,7 @@ impl MultiSourceEngine {
                 for b in 0..N_BANDS {
                     amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
                 }
-                let tap = tap_from_early(t, amp, listener, direct_delay_s);
+                let tap = tap_from_early(t, amp, listener, t_ref);
                 if gain > 1e-12 {
                     let inv_g = 1.0 / gain;
                     for b in 0..N_BANDS {
@@ -1097,7 +1135,7 @@ impl MultiSourceEngine {
         for (si, dto_list) in snap.sources_early.iter().enumerate() {
             let taps: Vec<Tap> = dto_list
                 .iter()
-                .map(|d| Tap::pressure_dir(d.delay_s, 1.0, d.gain, d.direction, "early"))
+                .map(|d| Tap::pressure_dir(d.delay_s, 1.0, d.gain, d.direction, ""))
                 .collect();
             if !self.sources[si].swap_early_taps_crossfade(taps, fade_len) {
                 return false;
@@ -1108,11 +1146,20 @@ impl MultiSourceEngine {
         true
     }
 
-    /// **严格零堆分配**逐块连续更新直达声（Layer 1：距离 `1/r` + 空气吸收 + 指向性 + 世界到达方向）。
+    /// **严格零堆分配**逐块连续更新直达声（Layer 1：距离 `1/r` + 相对到达时间差 + 空气吸收 + 指向性 + 世界到达方向）。
     pub fn update_listener_live(&mut self, listener: [f64; 3]) {
         if !listener.iter().all(|v| v.is_finite()) {
             return;
         }
+        let t_ref = if self.has_fem_modes {
+            0.0
+        } else {
+            self.source_positions
+                .iter()
+                .map(|&p| dist(p, listener) / self.c_sound)
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0)
+        };
         for si in 0..self.sources.len() {
             let src_pos = self.source_positions[si];
             let r = dist(src_pos, listener);
@@ -1126,6 +1173,7 @@ impl MultiSourceEngine {
                 gain * g_emit[b] * (-0.5 * self.m_air[b] * r).exp() * inv_r
             });
             self.sources[si].update_direct_live(dir_to_src, band_gains);
+            self.sources[si].update_direct_delay_s((r / self.c_sound - t_ref).max(0.0));
         }
     }
 
@@ -1186,7 +1234,9 @@ impl MultiSourceEngine {
         fdn_r.fill(0.0);
         src_out_l.fill(0.0);
         src_out_r.fill(0.0);
-        self.late_mix.fill(0.0);
+        for buf in &mut self.late_src_bufs {
+            buf.fill(0.0);
+        }
         let use_shared_foa = self.shared_foa.is_some();
         if use_shared_foa {
             self.foa_w.fill(0.0);
@@ -1229,11 +1279,10 @@ impl MultiSourceEngine {
                 }
             }
             let g = self.source_gains[si];
+            let lbuf = &mut self.late_src_bufs[si];
             for k in 0..n {
                 let v = sig[k];
-                if v.is_finite() {
-                    self.late_mix[k] += g * v as f64;
-                }
+                lbuf[k] = if v.is_finite() { g * v as f64 } else { 0.0 };
             }
         }
         if let Some(dec) = self.shared_foa.as_mut() {
@@ -1339,7 +1388,9 @@ impl MultiSourceEngine {
         cont_r.fill(0.0);
         early_l.fill(0.0);
         early_r.fill(0.0);
-        self.late_mix.fill(0.0);
+        for buf in &mut self.late_src_bufs {
+            buf.fill(0.0);
+        }
         let use_shared_foa = self.shared_foa.is_some();
         if use_shared_foa {
             self.foa_w.fill(0.0);
@@ -1378,11 +1429,10 @@ impl MultiSourceEngine {
                 );
             }
             let g = self.source_gains[si];
+            let lbuf = &mut self.late_src_bufs[si];
             for k in 0..n {
                 let v = sig[k];
-                if v.is_finite() {
-                    self.late_mix[k] += g * v as f64;
-                }
+                lbuf[k] = if v.is_finite() { g * v as f64 } else { 0.0 };
             }
         }
 
@@ -1463,7 +1513,23 @@ impl MultiSourceEngine {
 
     fn render_shared_late_add_into(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         let n = self.block;
-        self.shared_fdn.process_mono_into(&self.late_mix, &mut self.late_chans);
+        let n_src = self.late_src_bufs.len();
+        if n_src == 1 {
+            self.shared_fdn.process_mono_into(&self.late_src_bufs[0], &mut self.late_chans);
+        } else if n_src > 1 {
+            // 零堆分配栈数组切片：各声源经两两正交的 Walsh-Hadamard 16 维向量非相干注入共享 FDN
+            let empty: &[f64] = &[];
+            let mut slices = [empty; rart_core::render::late::MAX_FDN_SOURCES];
+            let used = n_src.min(rart_core::render::late::MAX_FDN_SOURCES);
+            for s in 0..used {
+                slices[s] = &self.late_src_bufs[s];
+            }
+            self.shared_fdn.process_multisource_into(&slices[..used], n, &mut self.late_chans);
+        } else {
+            for c in 0..2 {
+                self.late_chans[c].fill(0.0);
+            }
+        }
         if let Some(hp) = self.shared_fdn_hp.as_mut() {
             for c in 0..2 {
                 for k in 0..n {
@@ -1501,7 +1567,9 @@ impl MultiSourceEngine {
 
         out_l.fill(0.0);
         out_r.fill(0.0);
-        self.late_mix.fill(0.0);
+        for buf in &mut self.late_src_bufs {
+            buf.fill(0.0);
+        }
         let use_shared_foa = self.shared_foa.is_some();
         if use_shared_foa {
             self.foa_w.fill(0.0);
@@ -1545,11 +1613,10 @@ impl MultiSourceEngine {
                 }
             }
             let g = self.source_gains[si];
+            let lbuf = &mut self.late_src_bufs[si];
             for k in 0..n {
                 let v = sig[k];
-                if v.is_finite() {
-                    self.late_mix[k] += g * v as f64;
-                }
+                lbuf[k] = if v.is_finite() { g * v as f64 } else { 0.0 };
             }
         }
 
