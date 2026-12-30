@@ -17,6 +17,12 @@
 //! 那是毫秒级的事（`PLAN21 §4.3` 明令禁止在音频线程重建这类结构）。
 
 use rart_core::bundle::Bundle;
+#[path = "live_early.rs"]
+mod live_early;
+use live_early::LiveEarly;
+
+const DIRECT_MIN_DISTANCE_M: f64 = 0.25;
+
 use rart_core::geom::early::{self, EarlyOpts, EarlyTap};
 use rart_core::geom::obj::MeshData;
 use rart_core::pose::math::Quat;
@@ -163,7 +169,7 @@ impl BinauralEngine {
         let t_ref_single = if bundle.fem_modes.is_some() { 0.0 } else { direct_delay_s };
         // ⭐ 指向性按「声源 → 听点」发射方向取；HRTF 到达方向按「听点 → 声源」取
         let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
-        let direct = Tap::pressure_dir((direct_delay_s - t_ref_single).max(0.0), r,
+        let direct = Tap::pressure_dir((direct_delay_s - t_ref_single).max(0.0), r.max(DIRECT_MIN_DISTANCE_M),
             std::array::from_fn(|b| gain * g_direct[b] * (-0.5 * m_air[b] * r).exp()),
             unit(sub(src.pos, dst)), "direct");
 
@@ -493,6 +499,9 @@ impl Default for RenderProfile {
 /// 序列化友好的单条早期反射抽头（供 Web Worker 离线射线追踪后跨线程传送给 AudioWorklet）。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EarlyTapDto {
+    /// Excess travel time over this source's direct path, in seconds.
+    /// Reject legacy absolute timestamps instead of silently shifting old snapshots.
+    #[serde(rename = "excess_delay_s")]
     pub delay_s: f64,
     pub gain: [f64; N_BANDS],
     pub direction: [f64; 3],
@@ -512,6 +521,7 @@ pub struct MultiSourceEngine {
     pub profile: RenderProfile,
     room_id_hash: u64,
     sources: Vec<SpatialRenderer>,
+    live_early: Vec<LiveEarly>,
     source_gains: Vec<f64>,
     source_positions: Vec<[f64; 3]>,
     source_aims: Vec<[f64; 3]>,
@@ -728,6 +738,7 @@ impl MultiSourceEngine {
             std::borrow::Cow::Borrowed(map)
         };
 
+        let mut live_early = Vec::new();
         let mut sources = Vec::with_capacity(scene.sources.len());
         let mut source_gains = Vec::with_capacity(scene.sources.len());
         let mut source_positions = Vec::with_capacity(scene.sources.len());
@@ -802,7 +813,7 @@ impl MultiSourceEngine {
             let g_direct = dir.gain(unit(sub(dst, src.pos)), aim);
             let direct = Tap::pressure_dir(
                 rel_direct_delay_s,
-                r,
+                r.max(DIRECT_MIN_DISTANCE_M),
                 std::array::from_fn(|b| gain * g_direct[b] * (-0.5 * m_air[b] * r).exp()),
                 unit(sub(src.pos, dst)),
                 "direct",
@@ -854,7 +865,7 @@ impl MultiSourceEngine {
                 )
             };
 
-            let cfg = EngineConfig {
+            let mut cfg = EngineConfig {
                 direct,
                 early: early_out.clone(),
                 diffuse: Vec::new(),
@@ -871,6 +882,12 @@ impl MultiSourceEngine {
                 tail: None,
                 late_transition: None,
             };
+            if profile.early_mode == EarlySpatialMode::FoAmbisonics {
+                // Core consumes the tap Vec on swap. Keep both fading sets here instead.
+                live_early.push(LiveEarly::new(fs, block, cache.groups.len().max(48),
+                    rel_direct_delay_s, &cfg.early, cfg.modal.as_ref().map(|m| m.1)));
+                cfg.early.clear();
+            }
             let is_sub_lpf = profile.sub_fast_path
                 && matches!(dsp_spec.crossover, CrossoverFilter::Lr4LowPass(fc) if fc <= 160.0);
             let s_cfg = SpatialConfig {
@@ -985,6 +1002,7 @@ impl MultiSourceEngine {
             profile,
             room_id_hash: cache.room_id_hash,
             sources,
+            live_early,
             source_gains,
             source_positions,
             source_aims,
@@ -1032,7 +1050,7 @@ impl MultiSourceEngine {
     /// 是否存在任一声源正在执行原位早期反射交叉淡化。
     #[inline]
     pub fn is_early_fading(&self) -> bool {
-        self.sources.iter().any(|s| s.is_early_fading())
+        self.live_early.iter().any(LiveEarly::fading)
     }
 
     /// 离线/后台线程纯几何计算漫游新听点的早期反射快照（零 FDN/HRTF/FFT 分配，供 Web Worker 异步推送）。
@@ -1046,16 +1064,6 @@ impl MultiSourceEngine {
         let mut sources_early = Vec::with_capacity(self.sources.len());
         let mut unit_early_spec_sq_sum = [0.0f64; N_BANDS];
         let mut total_band_pow = [0.0f64; N_BANDS];
-
-        let t_ref = if self.has_fem_modes {
-            0.0
-        } else {
-            self.source_positions
-                .iter()
-                .map(|&p| dist(p, listener) / c)
-                .fold(f64::INFINITY, f64::min)
-                .max(0.0)
-        };
 
         for si in 0..self.sources.len() {
             let src_pos = self.source_positions[si];
@@ -1084,7 +1092,7 @@ impl MultiSourceEngine {
                 for b in 0..N_BANDS {
                     amp[b] *= gain * g_emit[b] * (-0.5 * m_air[b] * path_len).exp();
                 }
-                let tap = tap_from_early(t, amp, listener, t_ref);
+                let tap = tap_from_early(t, amp, listener, dist(src_pos, listener) / c);
                 if gain > 1e-12 {
                     let inv_g = 1.0 / gain;
                     for b in 0..N_BANDS {
@@ -1121,7 +1129,7 @@ impl MultiSourceEngine {
         }
     }
 
-    /// 实时音频线程超轻量原位应用早期反射快照（零射线追踪、零 FDN/HRTF/FFT 分配，耗时 < 20 µs）。
+    /// 实时音频线程超轻量原位应用早期反射快照（零射线追踪、零堆分配，超过预留容量时整组拒绝）。
     /// 仅在 `wasm_optimized`（`FoAmbisonics` + `sub_fast_path`）下启用，成功返回 `true`。
     pub fn apply_early_move_snapshot(
         &mut self,
@@ -1131,15 +1139,15 @@ impl MultiSourceEngine {
         if snap.n_sources != self.sources.len() || snap.sources_early.len() != self.sources.len() {
             return false;
         }
+        if self.live_early.len() != snap.n_sources || !crossfade_s.is_finite()
+            || snap.shared_tail_level_sq.iter().any(|v| !v.is_finite() || *v < 0.0)
+            || self.live_early.iter().zip(&snap.sources_early).any(|(bank, taps)| !bank.accepts(taps))
+        {
+            return false;
+        }
         let fade_len = ((crossfade_s * self.fs).round() as usize).max(self.block);
-        for (si, dto_list) in snap.sources_early.iter().enumerate() {
-            let taps: Vec<Tap> = dto_list
-                .iter()
-                .map(|d| Tap::pressure_dir(d.delay_s, 1.0, d.gain, d.direction, ""))
-                .collect();
-            if !self.sources[si].swap_early_taps_crossfade(taps, fade_len) {
-                return false;
-            }
+        for (bank, taps) in self.live_early.iter_mut().zip(&snap.sources_early) {
+            bank.swap(taps, fade_len);
         }
         self.shared_tail.level_sq = snap.shared_tail_level_sq;
         self.shared_fdn.set_tail(&self.shared_tail);
@@ -1163,7 +1171,7 @@ impl MultiSourceEngine {
         for si in 0..self.sources.len() {
             let src_pos = self.source_positions[si];
             let r = dist(src_pos, listener);
-            let r_eff = r.max(0.25);
+            let r_eff = r.max(DIRECT_MIN_DISTANCE_M);
             let inv_r = 1.0 / r_eff;
             let dir_to_src = unit(sub(src_pos, listener));
             let emit_dir = unit(sub(listener, src_pos));
@@ -1173,7 +1181,11 @@ impl MultiSourceEngine {
                 gain * g_emit[b] * (-0.5 * self.m_air[b] * r).exp() * inv_r
             });
             self.sources[si].update_direct_live(dir_to_src, band_gains);
-            self.sources[si].update_direct_delay_s((r / self.c_sound - t_ref).max(0.0));
+            let delay = (r / self.c_sound - t_ref).max(0.0);
+            self.sources[si].update_direct_delay_s(delay);
+            if let Some(bank) = self.live_early.get_mut(si) {
+                bank.set_direct(delay);
+            }
         }
     }
 
@@ -1213,6 +1225,9 @@ impl MultiSourceEngine {
         for si in 0..self.sources.len() {
             self.source_dsp[si].carry_over_state_from(&prev.source_dsp[si]);
             self.sources[si].carry_over_from(&mut prev.sources[si]);
+            if let (Some(next), Some(old)) = (self.live_early.get_mut(si), prev.live_early.get(si)) {
+                next.warm_from(old);
+            }
         }
         true
     }
@@ -1253,6 +1268,8 @@ impl MultiSourceEngine {
                 &self.dsp_buf
             };
             if use_shared_foa {
+                self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
+                    &mut self.foa_z, &mut self.foa_x]);
                 self.src_l.fill(0.0);
                 self.src_r.fill(0.0);
                 self.sources[si].process_split_add_into_ext(
@@ -1326,6 +1343,8 @@ impl MultiSourceEngine {
                 &self.dsp_buf
             };
             if use_shared_foa {
+                self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
+                    &mut self.foa_z, &mut self.foa_x]);
                 self.src_l.fill(0.0);
                 self.src_r.fill(0.0);
                 self.sources[si].process_split_add_into_ext(
@@ -1408,6 +1427,8 @@ impl MultiSourceEngine {
                 &self.dsp_buf
             };
             if use_shared_foa {
+                self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
+                    &mut self.foa_z, &mut self.foa_x]);
                 self.sources[si].process_split_add_into_ext(
                     sig,
                     q,
@@ -1482,6 +1503,8 @@ impl MultiSourceEngine {
                 &self.dsp_buf
             };
             if use_shared_foa {
+                self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
+                    &mut self.foa_z, &mut self.foa_x]);
                 self.sources[si].process_split_add_into_ext(
                     sig,
                     q,
@@ -1587,6 +1610,8 @@ impl MultiSourceEngine {
                 &self.dsp_buf
             };
             if use_shared_foa {
+                self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
+                    &mut self.foa_z, &mut self.foa_x]);
                 self.src_l.fill(0.0);
                 self.src_r.fill(0.0);
                 self.sources[si].process_split_add_into_ext(

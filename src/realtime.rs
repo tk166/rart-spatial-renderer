@@ -343,12 +343,22 @@ impl RealtimeControls {
         })
     }
 
-    /// 零锁写入最新 RART 世界系听者坐标（米），每块实时驱动直达声距离衰减、空气吸收与双耳方位。
+    /// 写者互斥发布最新 RART 世界系听者坐标（米），每块实时驱动直达声距离衰减、空气吸收与双耳方位。
     pub fn set_listener_pos(&self, pos: [f64; 3]) {
         if !pos.iter().all(|v| v.is_finite()) {
             return;
         }
-        self.listener_seq.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let seq = self.listener_seq.load(Ordering::Relaxed);
+            if seq & 1 == 0 && self.listener_seq.compare_exchange_weak(
+                seq, seq.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed,
+            ).is_ok() {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        // Pair with the reader fence if it observes any coordinate from this write.
+        std::sync::atomic::fence(Ordering::Release);
         self.listener_xyz_bits[0].store(pos[0].to_bits(), Ordering::Relaxed);
         self.listener_xyz_bits[1].store(pos[1].to_bits(), Ordering::Relaxed);
         self.listener_xyz_bits[2].store(pos[2].to_bits(), Ordering::Relaxed);
@@ -371,7 +381,8 @@ impl RealtimeControls {
             let x = f64::from_bits(self.listener_xyz_bits[0].load(Ordering::Relaxed));
             let y = f64::from_bits(self.listener_xyz_bits[1].load(Ordering::Relaxed));
             let z = f64::from_bits(self.listener_xyz_bits[2].load(Ordering::Relaxed));
-            let s2 = self.listener_seq.load(Ordering::Acquire);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.listener_seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 return Some([x, y, z]);
             }

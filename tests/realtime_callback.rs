@@ -513,7 +513,7 @@ fn rp2040_real_capture_through_tracker_to_callback_is_zero_alloc() {
     };
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../261211-rart-core/tests/fixtures/link_1600hz_3mbaud.bin");
+        .join("../rart-core/tests/fixtures/link_1600hz_3mbaud.bin");
     assert!(
         fixture.exists(),
         "缺少实板抓包测试固件 {}",
@@ -725,4 +725,87 @@ fn clock_sync_recovers_from_1s_deadzone_step_and_timestamp_rewind_zero_alloc() {
     assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "时钟重锚/倒退恢复期间发生堆释放");
     assert!(err_1s < 2.0, "1.0 s 死区跳变应恢复锁相跟踪 +60°，实测误差 {err_1s:.2}°");
     assert!(err_rewind < 2.0, "时间戳归零倒退应清空队列并跟踪 -45°，实测误差 {err_rewind:.2}°");
+}
+
+#[test]
+fn listener_snapshots_are_coherent_with_multiple_writers() {
+    let controls = rart_spatial::RealtimeControls::new(1.0, false);
+    assert_eq!(controls.listener_pos(), None);
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for sign in [-1.0, 1.0] {
+            let (c, start) = (&controls, &barrier);
+            scope.spawn(move || {
+                start.wait();
+                for i in 1..50001 {
+                    let x = sign * i as f64;
+                    c.set_listener_pos([x, -x, x * 2.0]);
+                }
+            });
+        }
+        barrier.wait();
+        for _ in 0..100000 {
+            if let Some([x, y, z]) = controls.listener_pos() {
+                assert_eq!((y, z), (-x, x * 2.0));
+            }
+        }
+    });
+    let last = controls.listener_pos().unwrap();
+    controls.set_listener_pos([f64::NAN; 3]);
+    assert_eq!(controls.listener_pos(), Some(last));
+}
+
+#[test]
+fn moving_foa_snapshot_swap_is_zero_alloc_and_near_gain_is_stable() {
+    use rart_core::render::directivity::Directivity;
+    use rart_spatial::{MultiSourceEngine, RenderProfile, RoomAcousticsCache, Source};
+    let bundle = box_bundle();
+    let cache = RoomAcousticsCache::new(&bundle).unwrap();
+    let scene = Scene {
+        listener: [2.0, 1.4, 1.25],
+        sources: vec![
+            Source { name: "a".into(), pos: [2.0, 1.3, 1.25], gain_db: 0.0 },
+            Source { name: "b".into(), pos: [2.0, 1.7, 1.25], gain_db: 0.0 },
+        ],
+    };
+    let omni = Directivity::omni();
+    let map = hrtf();
+    let build = || MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
+        &bundle, &cache, &scene, &map, 48000.0, 128, &[(&omni, [1., 0., 0.]); 2],
+        &[], Quat::IDENTITY, RenderProfile::wasm_optimized(),
+    ).unwrap();
+    let mut engine = build();
+    let mut reference = build();
+    engine.update_listener_live(scene.listener);
+    let x = tone_pcm(128, 48000., 440.);
+    let (mut l, mut r, mut a, mut b) = ([0.; 128], [0.; 128], [0.; 128], [0.; 128]);
+    for _ in 0..8 {
+        engine.render_block_into(&[&x, &x], Quat::IDENTITY, &mut l, &mut r);
+        reference.render_block_into(&[&x, &x], Quat::IDENTITY, &mut a, &mut b);
+        for (u, v) in l.iter().chain(&r).zip(a.iter().chain(&b)) {
+            assert!((u - v).abs() < 1e-5);
+        }
+    }
+    let snap = engine.compute_early_move_snapshot(&cache, scene.listener);
+    assert!(snap.sources_early.iter().all(|list| !list.is_empty()));
+    let mut oversized = snap.clone();
+    oversized.sources_early[1].resize(1000, snap.sources_early[1][0].clone());
+    assert!(!engine.apply_early_move_snapshot(&oversized, 0.01));
+    assert!(!engine.is_early_fading());
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
+    for listener in [[2., 1.6, 1.25], scene.listener] {
+        engine.update_listener_live(listener);
+        assert!(engine.apply_early_move_snapshot(&snap, 0.01));
+        assert!(engine.is_early_fading());
+        for _ in 0..20 {
+            engine.render_block_into(&[&x, &x], Quat::IDENTITY, &mut l, &mut r);
+        }
+        assert!(!engine.is_early_fading());
+    }
+    COUNTING.with(|c| c.set(false));
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0);
+    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0);
+    assert!(l.iter().chain(&r).all(|s| s.is_finite()));
 }
