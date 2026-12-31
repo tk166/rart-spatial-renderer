@@ -164,6 +164,7 @@ impl SceneRebuildWorker {
         let rebuilds_completed = Arc::new(AtomicU64::new(0));
         let rebuilds_w = Arc::clone(&rebuilds_completed);
         let last_rebuild_us = Arc::new(AtomicU64::new(0));
+        #[cfg(not(target_arch = "wasm32"))]
         let last_rebuild_w = Arc::clone(&last_rebuild_us);
         let last_error = Arc::new(Mutex::new(None));
         let last_err_w = Arc::clone(&last_error);
@@ -181,6 +182,7 @@ impl SceneRebuildWorker {
                 req_rx,
                 stop_w,
                 rebuilds_w,
+                #[cfg(not(target_arch = "wasm32"))]
                 last_rebuild_w,
                 last_err_w,
                 atomic_pose,
@@ -243,6 +245,7 @@ fn worker_loop(
     req_rx: Receiver<SceneUpdateRequest>,
     stop: Arc<AtomicBool>,
     rebuilds_completed: Arc<AtomicU64>,
+    #[cfg(not(target_arch = "wasm32"))]
     last_rebuild_us: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     atomic_pose: Option<Arc<AtomicPose>>,
