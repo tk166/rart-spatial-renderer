@@ -1618,17 +1618,24 @@ fn approach(cur: f32, target: f32, step: f32) -> f32 {
 
 #[inline]
 fn clamp_sample(v: f32, clipped: &mut u64) -> f32 {
+    // -1 dBFS (0.89) 以内严格透明线性（保证低/常规电平与参考渲染逐位一致）；
+    // 超过后采用与 rart-showcase 一致的平滑 tanh 软限幅（输出严格 < 0.999），
+    // 支持高 Master Gain（最高 +20 dB）不产生硬削波爆音；
+    // 输入超过 0.99 或非有限值时仍累计 clipped_samples 供过载/限幅监测。
+    const KNEE: f32 = 0.89;
+    const HEAD: f32 = 0.109;
     if !v.is_finite() {
         *clipped += 1;
-        0.0
-    } else if v > 0.99 {
-        *clipped += 1;
-        0.99
-    } else if v < -0.99 {
-        *clipped += 1;
-        -0.99
-    } else {
+        return 0.0;
+    }
+    let ax = v.abs();
+    if ax <= KNEE {
         v
+    } else {
+        if ax > 0.99 {
+            *clipped += 1;
+        }
+        v.signum() * (KNEE + HEAD * ((ax - KNEE) / HEAD).tanh())
     }
 }
 
@@ -2185,5 +2192,37 @@ pub mod cpal_out {
             elapsed_s: start.elapsed().as_secs_f64(),
             tracker_snapshot,
         })
+    }
+}
+
+#[cfg(test)]
+mod soft_limit_tests {
+    use super::clamp_sample;
+
+    #[test]
+    fn clamp_sample_is_linear_below_knee_and_soft_limits_high_gain() {
+        let mut clipped = 0u64;
+        for v in [-0.89f32, -0.5, 0.0, 0.42, 0.89] {
+            let out = clamp_sample(v, &mut clipped);
+            assert_eq!(out, v, "below -1 dBFS knee must be bit-exact linear");
+        }
+        assert_eq!(clipped, 0);
+
+        // 0.95 处于软拐点内（已平滑压缩，尚未超 0.99 过载阈值）
+        let mid = clamp_sample(0.95, &mut clipped);
+        assert!(mid > 0.89 && mid < 0.95, "soft knee should compress smoothly: {mid}");
+        assert_eq!(clipped, 0);
+
+        // +20 dB 过载（10.0）应平滑收敛至 < 0.999 且记录过载计数
+        let hi_pos = clamp_sample(10.0, &mut clipped);
+        let hi_neg = clamp_sample(-10.0, &mut clipped);
+        assert!(hi_pos > 0.99 && hi_pos < 0.9995, "positive overload out of soft ceiling: {hi_pos}");
+        assert_eq!(hi_neg, -hi_pos);
+        assert_eq!(clipped, 2);
+
+        // 非有限值归零并计入过载
+        assert_eq!(clamp_sample(f32::NAN, &mut clipped), 0.0);
+        assert_eq!(clamp_sample(f32::INFINITY, &mut clipped), 0.0);
+        assert_eq!(clipped, 4);
     }
 }
