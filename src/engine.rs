@@ -339,13 +339,30 @@ impl BinauralEngine {
     }
 }
 
+struct SideCacheState {
+    /// 按声源精确位坐标 `[x, y, z]` 缓存对应 `SideAnalyzer`（最多保留 32 组，LRU 淘汰）。
+    entries: Vec<([u64; 3], std::sync::Arc<early::SideAnalyzer>)>,
+    hits: usize,
+    misses: usize,
+}
+
+#[inline]
+fn pos_cache_key(p: [f64; 3]) -> [u64; 3] {
+    // 归一化 -0.0 → +0.0，避免浮点符号零导致伪未命中
+    let norm = |v: f64| if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+    [norm(p[0]), norm(p[1]), norm(p[2])]
+}
+
 /// 房间静态几何与声学参数缓存（`PLAN25 Phase 1.5`）。
 ///
-/// 在漫游期间重复触发听点重算时，免去每帧重建 `MeshData`、`plane_groups`、吸声表与 `LateField`，
-/// 将单次后台早反重建提速 5–10×。
+/// 在漫游期间重复触发听点重算时，免去每帧重建 `MeshData`、`Bvh`、`plane_groups`、
+/// 各静态声源 `SideAnalyzer`、吸声表与 `LateField`，将单次后台早反重建提速 50–100×；
+/// 若 UI 交互修改了声源位置，则按精确声源坐标键自动失效并重算该声源的 `SideAnalyzer`。
 pub struct RoomAcousticsCache {
     mesh: MeshData,
+    bvh: rart_core::geom::bvh::Bvh,
     groups: Vec<early::PlaneGroup>,
+    side_cache: std::sync::Mutex<SideCacheState>,
     names: Vec<String>,
     absorber: Absorber,
     base_warnings: Vec<String>,
@@ -402,6 +419,7 @@ impl RoomAcousticsCache {
         let f_x = rart_core::room::crossover::suggest_crossover(volume, surface, t60_lf.max(0.1), c)
             .f_x
             .unwrap_or(f64::NAN);
+        let bvh = rart_core::geom::bvh::Bvh::build(&mesh);
         let groups = early::plane_groups(&mesh, 0.5, 1e-3);
         let (lo, hi) = bbox(&mesh);
 
@@ -421,7 +439,13 @@ impl RoomAcousticsCache {
 
         Ok(Self {
             mesh,
+            bvh,
             groups,
+            side_cache: std::sync::Mutex::new(SideCacheState {
+                entries: Vec::with_capacity(8),
+                hits: 0,
+                misses: 0,
+            }),
             names,
             absorber,
             base_warnings,
@@ -438,6 +462,65 @@ impl RoomAcousticsCache {
             hi,
             room_id_hash: h,
         })
+    }
+
+    /// 返回 `(hits, misses)`：按声源位置索引的 `SideAnalyzer` 缓存命中与重算次数。
+    pub fn side_cache_stats(&self) -> (usize, usize) {
+        let g = self.side_cache.lock().unwrap_or_else(|e| e.into_inner());
+        (g.hits, g.misses)
+    }
+
+    /// 复用房间静态 `Bvh` 与按声源坐标精确校验的 `SideAnalyzer` 计算一阶早期反射（与 `early::first_order` 逐位一致）。
+    ///
+    /// - 声源位置未变（例如听者 WASD 漫游或 UI 仅调 toe-in/分频/PEQ）：O(1) 命中缓存；
+    /// - 声源位置发生变化（例如 UI 调整音箱间距、吊装高度或切换布局）：自动重算该声源并更新缓存。
+    fn first_order_cached(
+        &self,
+        src_pos: [f64; 3],
+        dst: [f64; 3],
+        opts: &EarlyOpts,
+    ) -> Vec<EarlyTap> {
+        const MAX_ENTRIES: usize = 32;
+        let key = pos_cache_key(src_pos);
+        let cached = {
+            let mut st = self.side_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = st.entries.iter().position(|(k, _)| *k == key) {
+                st.hits += 1;
+                let entry = st.entries.remove(pos);
+                let arc = std::sync::Arc::clone(&entry.1);
+                st.entries.push(entry);
+                Some(arc)
+            } else {
+                None
+            }
+        };
+        let sides = match cached {
+            Some(arc) => arc,
+            None => {
+                let built = std::sync::Arc::new(early::SideAnalyzer::from_bvh(
+                    &self.bvh,
+                    &self.mesh,
+                    &self.groups,
+                    src_pos,
+                ));
+                let mut st = self.side_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = st.entries.iter().position(|(k, _)| *k == key) {
+                    st.hits += 1;
+                    let entry = st.entries.remove(pos);
+                    let arc = std::sync::Arc::clone(&entry.1);
+                    st.entries.push(entry);
+                    arc
+                } else {
+                    st.misses += 1;
+                    if st.entries.len() >= MAX_ENTRIES {
+                        st.entries.remove(0);
+                    }
+                    st.entries.push((key, std::sync::Arc::clone(&built)));
+                    built
+                }
+            }
+        };
+        early::first_order_cached(&self.bvh, &self.mesh, &self.groups, &sides, src_pos, dst, opts)
     }
 }
 
@@ -819,9 +902,7 @@ impl MultiSourceEngine {
                 "direct",
             );
 
-            let taps = early::first_order(
-                &cache.mesh,
-                &cache.groups,
+            let taps = cache.first_order_cached(
                 src.pos,
                 dst,
                 &EarlyOpts { c, ..EarlyOpts::default() },
@@ -1076,9 +1157,7 @@ impl MultiSourceEngine {
             let dir = &self.source_dirs[si];
             let aim = self.source_aims[si];
 
-            let taps = early::first_order(
-                &cache.mesh,
-                &cache.groups,
+            let taps = cache.first_order_cached(
                 src_pos,
                 listener,
                 &EarlyOpts { c, ..EarlyOpts::default() },

@@ -975,3 +975,96 @@ fn multi_source_preserves_haas_relative_delay_and_incoherent_fdn() {
     assert!((db_in - 3.01).abs() < 1.2, "同相双源晚场能量偏离 +3 dB: {db_in:+.2} dB");
     assert!((db_anti - 3.01).abs() < 1.2, "反相双源晚场抵消异常: {db_anti:+.2} dB");
 }
+
+/// 验证 `RoomAcousticsCache` 按声源精确位置缓存 `Bvh + SideAnalyzer`：
+/// 1. 听者连续漫游且声源不动时 100% 命中缓存（misses 不增、hits 递增），结果与全新无缓存计算逐位一致；
+/// 2. UI 修改声源坐标（如调音箱间距/吊高）时立刻检测到变化并重算新声源缓存，结果仍与全新无缓存计算逐位一致。
+#[test]
+fn room_cache_reuses_side_analyzer_on_walk_and_invalidates_on_source_move() {
+    use rart_spatial::{MultiSourceEngine, RenderProfile, RoomAcousticsCache, Source, SourceDspSpec};
+
+    let b = box_bundle();
+    let map = hrtf();
+    let cache = RoomAcousticsCache::new(&b).expect("cache");
+
+    let scene1 = Scene {
+        listener: [3.2, 1.8, 1.4],
+        sources: vec![
+            Source { name: "L".into(), pos: [0.8, 0.9, 1.2], gain_db: 0.0 },
+            Source { name: "R".into(), pos: [0.8, 2.9, 1.2], gain_db: 0.0 },
+        ],
+    };
+    let omni = rart_core::render::directivity::Directivity::omni();
+    let dirs1 = vec![(&omni, [1.0, 0.0, 0.0]), (&omni, [1.0, 0.0, 0.0])];
+    let dsps1 = vec![SourceDspSpec::default(), SourceDspSpec::default()];
+    let eng1 = MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
+        &b,
+        &cache,
+        &scene1,
+        &map,
+        48000.0,
+        128,
+        &dirs1,
+        &dsps1,
+        Quat::IDENTITY,
+        RenderProfile::wasm_optimized(),
+    )
+    .expect("eng1");
+    // 构造 2 个新声源：0 hit, 2 misses
+    assert_eq!(cache.side_cache_stats(), (0, 2));
+
+    // 听者连续漫游到 3 个不同点：声源位置未变 → 全部命中缓存（hits +6, misses 仍为 2）
+    for pos in [[2.8, 1.5, 1.4], [2.4, 2.2, 1.5], [3.5, 1.1, 1.3]] {
+        let snap_cached = eng1.compute_early_move_snapshot(&cache, pos);
+        let fresh_cache = RoomAcousticsCache::new(&b).expect("fresh");
+        let snap_fresh = eng1.compute_early_move_snapshot(&fresh_cache, pos);
+        assert_eq!(snap_cached.sources_early.len(), snap_fresh.sources_early.len());
+        for (a, b_taps) in snap_cached.sources_early.iter().zip(&snap_fresh.sources_early) {
+            assert_eq!(a.len(), b_taps.len());
+            for (ta, tb) in a.iter().zip(b_taps) {
+                assert_eq!(ta.delay_s.to_bits(), tb.delay_s.to_bits());
+                assert_eq!(ta.direction, tb.direction);
+                assert_eq!(ta.gain, tb.gain);
+            }
+        }
+    }
+    assert_eq!(cache.side_cache_stats(), (6, 2));
+
+    // 模拟 UI 交互修改了右音箱位置（如调整 Spacing / Trim Height），左音箱保持不变
+    let scene2 = Scene {
+        listener: [3.2, 1.8, 1.4],
+        sources: vec![
+            Source { name: "L".into(), pos: [0.8, 0.9, 1.2], gain_db: 0.0 },
+            Source { name: "R".into(), pos: [0.8, 3.3, 1.8], gain_db: 0.0 },
+        ],
+    };
+    let eng2 = MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
+        &b,
+        &cache,
+        &scene2,
+        &map,
+        48000.0,
+        128,
+        &dirs1,
+        &dsps1,
+        Quat::IDENTITY,
+        RenderProfile::wasm_optimized(),
+    )
+    .expect("eng2");
+    // 左源命中 (+1 hit)，右源坐标变了立刻重算 (+1 miss)
+    assert_eq!(cache.side_cache_stats(), (7, 3));
+
+    // 变动后的新场景漫游，与全新无缓存计算逐位一致，且两源再次 100% 命中
+    let snap2_cached = eng2.compute_early_move_snapshot(&cache, [2.5, 1.9, 1.4]);
+    let fresh_cache2 = RoomAcousticsCache::new(&b).expect("fresh2");
+    let snap2_fresh = eng2.compute_early_move_snapshot(&fresh_cache2, [2.5, 1.9, 1.4]);
+    for (a, b_taps) in snap2_cached.sources_early.iter().zip(&snap2_fresh.sources_early) {
+        assert_eq!(a.len(), b_taps.len());
+        for (ta, tb) in a.iter().zip(b_taps) {
+            assert_eq!(ta.delay_s.to_bits(), tb.delay_s.to_bits());
+            assert_eq!(ta.direction, tb.direction);
+            assert_eq!(ta.gain, tb.gain);
+        }
+    }
+    assert_eq!(cache.side_cache_stats(), (9, 3));
+}
