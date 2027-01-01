@@ -809,3 +809,234 @@ fn moving_foa_snapshot_swap_is_zero_alloc_and_near_gain_is_stable() {
     assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0);
     assert!(l.iter().chain(&r).all(|s| s.is_finite()));
 }
+
+/// **Phase 1A 硬门禁**：12 声源（7.1.4）@ 48 kHz 零堆分配 + 实时 CPU 负载校验（同时覆盖音轨回放与实时虚拟声卡捕获路由模式）。
+#[test]
+fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use rart_core::render::directivity::Directivity;
+    use rart_spatial::{
+        live_input_channel, live_input_swap_channel, AudioEngine, CrossoverFilter,
+        EarlySpatialMode, MultiSourceEngine, RealtimeControls, RenderProfile, RoomAcousticsCache,
+        Source, SourceDspSpec, MAX_LIVE_SOURCES,
+    };
+
+    assert_eq!(MAX_LIVE_SOURCES, 24);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p4 = RenderProfile::adaptive(4);
+        assert_eq!(p4.early_mode, EarlySpatialMode::PerReflectionHrtf);
+        assert!(!p4.sub_fast_path);
+        let p5 = RenderProfile::adaptive(5);
+        assert_eq!(p5.early_mode, EarlySpatialMode::FoAmbisonics);
+        assert!(p5.sub_fast_path);
+    }
+
+    let fs = 48_000.0;
+    let block = 128usize;
+    let bundle = box_bundle();
+    let cache = RoomAcousticsCache::new(&bundle).unwrap();
+    let map = hrtf();
+
+    // 7.1.4 布局（12 声源：L, R, C, LFE, Ls, Rs, Lrs, Rrs, Ltf, Rtf, Ltr, Rtr）
+    let scene = Scene {
+        listener: [2.0, 1.5, 1.2],
+        sources: vec![
+            Source { name: "L".into(), pos: [3.2, 2.2, 1.2], gain_db: 0.0 },
+            Source { name: "R".into(), pos: [3.2, 0.8, 1.2], gain_db: 0.0 },
+            Source { name: "C".into(), pos: [3.3, 1.5, 1.2], gain_db: 0.0 },
+            Source { name: "LFE".into(), pos: [3.2, 1.5, 0.35], gain_db: 0.0 },
+            Source { name: "Ls".into(), pos: [2.0, 2.6, 1.2], gain_db: 0.0 },
+            Source { name: "Rs".into(), pos: [2.0, 0.4, 1.2], gain_db: 0.0 },
+            Source { name: "Lrs".into(), pos: [0.8, 2.3, 1.2], gain_db: 0.0 },
+            Source { name: "Rrs".into(), pos: [0.8, 0.7, 1.2], gain_db: 0.0 },
+            Source { name: "Ltf".into(), pos: [2.7, 2.2, 2.2], gain_db: 0.0 },
+            Source { name: "Rtf".into(), pos: [2.7, 0.8, 2.2], gain_db: 0.0 },
+            Source { name: "Ltr".into(), pos: [1.3, 2.2, 2.2], gain_db: 0.0 },
+            Source { name: "Rtr".into(), pos: [1.3, 0.8, 2.2], gain_db: 0.0 },
+        ],
+    };
+    let n_src = scene.sources.len();
+    assert_eq!(n_src, 12);
+
+    let omni = Directivity::omni();
+    let dirs: Vec<(&Directivity, [f64; 3])> = vec![(&omni, [-1.0, 0.0, 0.0]); n_src];
+    let mut dsp_specs = vec![SourceDspSpec::bypass(); n_src];
+    dsp_specs[3].crossover = CrossoverFilter::Lr4LowPass(120.0); // LFE 启用超低快路径
+
+    let eng = MultiSourceEngine::new_with_cache_dsp_and_pose(
+        &bundle,
+        &cache,
+        &scene,
+        &map,
+        fs,
+        block,
+        &dirs,
+        &dsp_specs,
+        Quat::IDENTITY,
+    )
+    .expect("build 12-source 7.1.4 engine");
+    assert_eq!(
+        eng.profile.early_mode,
+        EarlySpatialMode::FoAmbisonics,
+        "12 声源自适应档位应自动启用共享 FOA 早反"
+    );
+    assert!(eng.profile.sub_fast_path, "12 声源自适应档位应开启超低快路径");
+
+    let tracks: Vec<Vec<f32>> = (0..n_src)
+        .map(|i| tone_pcm(4800, fs, 180.0 + 90.0 * i as f64))
+        .collect();
+    let (mut pose_tx, pose_rx) = pose_channel(512);
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(0.4, true);
+    let (live_tx, live_rx) = live_input_swap_channel();
+
+    let cfg = RealtimeConfig {
+        pose_buffer_us: 3000,
+        max_turn_dps: 800.0,
+        initial_pose: Quat::IDENTITY,
+        gain: 0.4,
+        looping: true,
+        tail_drain_s: 0.0,
+    };
+    let mut cb = RealtimeCallback::new_live(
+        AudioEngine::Multi(eng),
+        pose_rx,
+        tracks,
+        cfg,
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        None,
+    )
+    .with_live_input_rx(live_rx);
+
+    let mut out = vec![0.0f32; block * 2];
+    // 预热 4 块
+    for _ in 0..4 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+
+    // ── A) 12 声源音轨播放模式：零分配 + RT CPU ──
+    for k in 0..120u64 {
+        let _ = pose_tx.try_push(PoseStamp {
+            t_us: k * 2667,
+            q: Quat::from_ypr_deg((k as f64) * 0.4, 0.0, 0.0),
+        });
+    }
+
+    let n_blocks = 120usize;
+    let audio_dur_s = (n_blocks * block) as f64 / fs;
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    let t_track = Instant::now();
+    COUNTING.with(|c| c.set(true));
+
+    let mut energy_track = 0.0f64;
+    for _ in 0..n_blocks {
+        cb.fill_interleaved(&mut out, 2);
+        for &s in &out {
+            assert!(s.is_finite());
+            energy_track += (s as f64) * (s as f64);
+        }
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let track_cpu_pct = t_track.elapsed().as_secs_f64() / audio_dur_s * 100.0;
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "12 声源音轨播放回调发生堆分配");
+    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "12 声源音轨播放回调发生堆释放");
+    assert!(energy_track > 1e-3, "12 声源音轨输出不应静音");
+
+    // ── B) 12 声源实时输入捕获 + 无锁热挂接 + 路由矩阵：零分配 + RT CPU ──
+    let (mut live_prod, live_cons) = live_input_channel(n_src, fs, fs).unwrap();
+    let live_stats = Arc::clone(live_cons.stats());
+
+    // 构造 12 路交错输入块并预填至目标水位（1024 帧）
+    let chunk_frames = 128usize;
+    let mut in_interleaved = vec![0.0f32; chunk_frames * n_src];
+    let mut sample_cursor = 0usize;
+    let fill_chunk = |buf: &mut [f32], start: &mut usize| {
+        for f in 0..chunk_frames {
+            let t = (*start + f) as f64 / fs;
+            for ch in 0..n_src {
+                let freq = 220.0 + 75.0 * ch as f64;
+                buf[f * n_src + ch] =
+                    (0.15 * (2.0 * std::f64::consts::PI * freq * t).sin()) as f32;
+            }
+        }
+        *start += chunk_frames;
+    };
+    for _ in 0..9 {
+        fill_chunk(&mut in_interleaved, &mut sample_cursor);
+        assert_eq!(live_prod.push_interleaved(&in_interleaved), chunk_frames);
+    }
+
+    // 预生成 12 路交错输入块表（不将测试正弦发生器的 sin() 算力计入音频回调 RT CPU）
+    let mut pregen_chunks: Vec<Vec<f32>> = Vec::with_capacity(n_blocks);
+    for _ in 0..n_blocks {
+        let mut buf = vec![0.0f32; chunk_frames * n_src];
+        fill_chunk(&mut buf, &mut sample_cursor);
+        pregen_chunks.push(buf);
+    }
+
+    // 验证自定义通道路由（交换 L/R 通道并静音 LFE 外的测试路后再恢复）
+    controls.set_channel_route(0, Some(1));
+    controls.set_channel_route(1, Some(0));
+    assert_eq!(controls.channel_route(0), Some(1));
+    assert_eq!(controls.channel_route(1), Some(0));
+
+    // 无锁挂接实时输入消费者（在开启零分配计数前发布，由回调内零分配/零释放完成交换）
+    live_tx.attach(live_cons);
+    controls.set_live_input_enabled(true);
+
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    let t_live = Instant::now();
+    COUNTING.with(|c| c.set(true));
+
+    let mut energy_live = 0.0f64;
+    for chunk in &pregen_chunks {
+        live_prod.push_interleaved(chunk);
+        cb.fill_interleaved(&mut out, 2);
+        for &s in &out {
+            assert!(s.is_finite());
+            energy_live += (s as f64) * (s as f64);
+        }
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let live_cpu_pct = t_live.elapsed().as_secs_f64() / audio_dur_s * 100.0;
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "12 声源实时输入热挂接与拉流发生堆分配");
+    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "12 声源实时输入热挂接与拉流发生堆释放");
+    assert!(energy_live > 1e-3, "12 声源实时输入输出不应静音");
+    assert_eq!(live_stats.underruns.load(Ordering::Relaxed), 0);
+    assert_eq!(live_stats.overruns.load(Ordering::Relaxed), 0);
+
+    // 验证运行期无锁卸载实时输入也严格零分配/零释放（旧消费者由后台 reclaim_garbage 释放）
+    live_tx.detach();
+    controls.set_live_input_enabled(false);
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    COUNTING.with(|c| c.set(true));
+    cb.fill_interleaved(&mut out, 2);
+    COUNTING.with(|c| c.set(false));
+    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "实时输入热卸载回调发生堆分配");
+    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "实时输入热卸载回调发生堆释放");
+    assert!(live_tx.reclaim_garbage(), "后台应成功回收卸载的 LiveInputConsumer");
+
+    println!(
+        "12-source (7.1.4) 48 kHz RT CPU: track={track_cpu_pct:.2}%, live_input={live_cpu_pct:.2}% (budget < 25%)"
+    );
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            track_cpu_pct < 25.0,
+            "12 声源音轨播放 RT CPU 超标: {track_cpu_pct:.2}% >= 25%"
+        );
+        assert!(
+            live_cpu_pct < 25.0,
+            "12 声源实时输入 RT CPU 超标: {live_cpu_pct:.2}% >= 25%"
+        );
+    }
+}

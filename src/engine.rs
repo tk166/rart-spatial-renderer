@@ -571,6 +571,30 @@ impl RenderProfile {
             Self::native_full()
         }
     }
+
+    /// 按并发声源数自适应选择渲染档位：
+    /// - `n_sources <= 4`：原生桌面保持逐反射 HRTF（`PerReflectionHrtf`, `sub_fast_path: false`），
+    ///   与既有 `native_full()` 逐位一致；WASM 保持 `wasm_optimized()`；
+    /// - `n_sources > 4`（如 5.1 / 7.1.4 / 9.1.6 / 24 声源）：自动启用共享 FOA 早反总线与超低快路径
+    ///   （`FoAmbisonics`, `sub_fast_path: true`），将 12–16 声源 48 kHz 实时负载稳控在 < 25% RT CPU。
+    pub const fn adaptive(n_sources: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = n_sources;
+            Self::wasm_optimized()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if n_sources <= 4 {
+                Self::native_full()
+            } else {
+                Self {
+                    early_mode: EarlySpatialMode::FoAmbisonics,
+                    sub_fast_path: true,
+                }
+            }
+        }
+    }
 }
 
 impl Default for RenderProfile {
@@ -772,7 +796,7 @@ impl MultiSourceEngine {
             source_dirs,
             source_dsp_specs,
             initial_pose,
-            RenderProfile::for_current_target(),
+            RenderProfile::adaptive(scene.sources.len()),
         )
     }
 
@@ -1424,23 +1448,28 @@ impl MultiSourceEngine {
             if use_shared_foa {
                 self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
                     &mut self.foa_z, &mut self.foa_x]);
-                self.src_l.fill(0.0);
-                self.src_r.fill(0.0);
-                self.sources[si].process_split_add_into_ext(
-                    sig,
-                    q,
-                    Some((out_l, out_r)),
-                    Some((&mut self.src_l, &mut self.src_r)),
-                    Some((
-                        &mut self.foa_w,
-                        &mut self.foa_y,
-                        &mut self.foa_z,
-                        &mut self.foa_x,
-                    )),
-                );
-                for k in 0..n {
-                    out_l[k] += self.src_l[k];
-                    out_r[k] += self.src_r[k];
+                if self.has_fem_modes {
+                    self.src_l.fill(0.0);
+                    self.src_r.fill(0.0);
+                    self.sources[si].process_split_add_into_ext(
+                        sig,
+                        q,
+                        Some((out_l, out_r)),
+                        Some((&mut self.src_l, &mut self.src_r)),
+                        None,
+                    );
+                    for k in 0..n {
+                        out_l[k] += self.src_l[k];
+                        out_r[k] += self.src_r[k];
+                    }
+                } else {
+                    self.sources[si].process_split_add_into_ext(
+                        sig,
+                        q,
+                        Some((out_l, out_r)),
+                        None,
+                        None,
+                    );
                 }
             } else {
                 self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);
@@ -1619,10 +1648,24 @@ impl MultiSourceEngine {
         if n_src == 1 {
             self.shared_fdn.process_mono_into(&self.late_src_bufs[0], &mut self.late_chans);
         } else if n_src > 1 {
-            // 零堆分配栈数组切片：各声源经两两正交的 Walsh-Hadamard 16 维向量非相干注入共享 FDN
+            // 零堆分配栈数组切片：各声源经两两正交的 Walsh-Hadamard 向量非相干注入共享 FDN；
+            // 当声源数超过 `MAX_FDN_SOURCES`（如 12/24 声源）时，将超出路轮转折叠至前 `MAX_FDN_SOURCES` 槽，
+            // 保证所有声源均进入共享晚场且全程零堆分配。
+            let max_fdn = rart_core::render::late::MAX_FDN_SOURCES;
+            if n_src > max_fdn {
+                for s in max_fdn..n_src {
+                    let dst = s % max_fdn;
+                    let (head, tail) = self.late_src_bufs.split_at_mut(s);
+                    let d = &mut head[dst];
+                    let src = &tail[0];
+                    for k in 0..n {
+                        d[k] += src[k];
+                    }
+                }
+            }
             let empty: &[f64] = &[];
             let mut slices = [empty; rart_core::render::late::MAX_FDN_SOURCES];
-            let used = n_src.min(rart_core::render::late::MAX_FDN_SOURCES);
+            let used = n_src.min(max_fdn);
             for s in 0..used {
                 slices[s] = &self.late_src_bufs[s];
             }
@@ -1691,23 +1734,28 @@ impl MultiSourceEngine {
             if use_shared_foa {
                 self.live_early[si].render(sig, [&mut self.foa_w, &mut self.foa_y,
                     &mut self.foa_z, &mut self.foa_x]);
-                self.src_l.fill(0.0);
-                self.src_r.fill(0.0);
-                self.sources[si].process_split_add_into_ext(
-                    sig,
-                    q,
-                    Some((out_l, out_r)),
-                    Some((&mut self.src_l, &mut self.src_r)),
-                    Some((
-                        &mut self.foa_w,
-                        &mut self.foa_y,
-                        &mut self.foa_z,
-                        &mut self.foa_x,
-                    )),
-                );
-                for k in 0..n {
-                    out_l[k] += self.src_l[k];
-                    out_r[k] += self.src_r[k];
+                if self.has_fem_modes {
+                    self.src_l.fill(0.0);
+                    self.src_r.fill(0.0);
+                    self.sources[si].process_split_add_into_ext(
+                        sig,
+                        q,
+                        Some((out_l, out_r)),
+                        Some((&mut self.src_l, &mut self.src_r)),
+                        None,
+                    );
+                    for k in 0..n {
+                        out_l[k] += self.src_l[k];
+                        out_r[k] += self.src_r[k];
+                    }
+                } else {
+                    self.sources[si].process_split_add_into_ext(
+                        sig,
+                        q,
+                        Some((out_l, out_r)),
+                        None,
+                        None,
+                    );
                 }
             } else {
                 self.sources[si].process_into(sig, q, &mut self.src_l, &mut self.src_r);

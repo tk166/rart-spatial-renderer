@@ -13,7 +13,7 @@
 //! 的 [`cpal_out`] 子模块中。
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -22,9 +22,10 @@ use rart_core::pose::math::Quat;
 use rart_core::runtime::{PoseConsumer, PoseStamp, PoseTracker};
 
 use crate::engine::{BinauralEngine, MultiSourceEngine};
+use crate::live_input::{LiveInputConsumer, LiveInputSwapRx};
 
 /// 实时多声源热路径最大并发声源数（预分配缓冲上限，保证音频回调零堆分配）。
-pub const MAX_LIVE_SOURCES: usize = 16;
+pub const MAX_LIVE_SOURCES: usize = 24;
 
 /// 统一单声源 / 多声源实时音频引擎包装（供 [`RealtimeCallback`] 无缝热切换）。
 pub enum AudioEngine {
@@ -325,6 +326,10 @@ pub struct RealtimeControls {
     listener_xyz_bits: [AtomicU64; 3],
     /// 声道自检纯音触发器（0 = 无，1 = 仅左声道 Ch0 440 Hz，2 = 仅右声道 Ch1 440 Hz）。
     channel_ping_cmd: AtomicU32,
+    /// 是否启用实时虚拟声卡/多声道捕获输入（关闭时走内存/流式音轨）。
+    live_input_enabled: AtomicBool,
+    /// 逐声源输入通道路由表：`0..MAX_LIVE_SOURCES` 表示 `Some(ch)`，`u8::MAX` 表示静音/未路由 `None`。
+    channel_routes: [AtomicU8; MAX_LIVE_SOURCES],
 }
 
 impl RealtimeControls {
@@ -340,6 +345,8 @@ impl RealtimeControls {
             listener_active: AtomicBool::new(false),
             listener_xyz_bits: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             channel_ping_cmd: AtomicU32::new(0),
+            live_input_enabled: AtomicBool::new(false),
+            channel_routes: std::array::from_fn(|i| AtomicU8::new(i as u8)),
         })
     }
 
@@ -472,6 +479,42 @@ impl RealtimeControls {
     #[inline]
     fn take_channel_ping(&self) -> u32 {
         self.channel_ping_cmd.swap(0, Ordering::AcqRel)
+    }
+
+    /// 启停实时输入通道路由模式（零锁原子切换，音频回调块边界生效）。
+    pub fn set_live_input_enabled(&self, enabled: bool) {
+        self.live_input_enabled.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_live_input_enabled(&self) -> bool {
+        self.live_input_enabled.load(Ordering::Acquire)
+    }
+
+    /// 设置第 `src_idx` 个房间扬声器绑定的实时输入通道索引（`None` 表示该路未绑定/静音）。
+    pub fn set_channel_route(&self, src_idx: usize, input_ch: Option<u8>) {
+        if src_idx >= MAX_LIVE_SOURCES {
+            return;
+        }
+        let encoded = match input_ch {
+            Some(ch) if (ch as usize) < MAX_LIVE_SOURCES => ch,
+            _ => u8::MAX,
+        };
+        self.channel_routes[src_idx].store(encoded, Ordering::Release);
+    }
+
+    /// 读取第 `src_idx` 个房间扬声器当前绑定的实时输入通道（默认恒等映射 `Some(src_idx as u8)`）。
+    #[inline]
+    pub fn channel_route(&self, src_idx: usize) -> Option<u8> {
+        if src_idx >= MAX_LIVE_SOURCES {
+            return None;
+        }
+        let v = self.channel_routes[src_idx].load(Ordering::Acquire);
+        if v == u8::MAX || (v as usize) >= MAX_LIVE_SOURCES {
+            None
+        } else {
+            Some(v)
+        }
     }
 }
 
@@ -841,6 +884,12 @@ pub struct RealtimeCallback {
     in_bufs: Vec<Vec<f32>>,
     /// 淡出引擎在音轨同步替换时使用的预分配输入缓冲。
     old_in_bufs: Vec<Vec<f32>>,
+    /// 实时捕获解交错临时缓冲（`MAX_LIVE_SOURCES × block`，零堆分配）。
+    live_in_bufs: Vec<Vec<f32>>,
+    /// 当前挂载的实时输入消费者（由音频线程独占消费）。
+    live_input: Option<LiveInputConsumer>,
+    /// 无锁实时输入热插拔接收端（允许运行中无缝启停/切换虚拟声卡）。
+    live_input_rx: Option<LiveInputSwapRx>,
     /// 淡出引擎渲染临时缓冲（len = block）。
     xfade_l: Vec<f32>,
     xfade_r: Vec<f32>,
@@ -953,6 +1002,9 @@ impl RealtimeCallback {
             samples_rendered: 0,
             in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
             old_in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
+            live_in_bufs: (0..MAX_LIVE_SOURCES).map(|_| vec![0.0; block]).collect(),
+            live_input: None,
+            live_input_rx: None,
             xfade_l: vec![0.0; block],
             xfade_r: vec![0.0; block],
             cont_l: vec![0.0; block],
@@ -1222,6 +1274,66 @@ impl RealtimeCallback {
         }
     }
 
+    /// 绑定无锁实时输入热插拔通道接收端（构造阶段调用，运行期热插拔零分配）。
+    pub fn set_live_input_rx(&mut self, rx: LiveInputSwapRx) {
+        self.live_input_rx = Some(rx);
+    }
+
+    /// 链式绑定无锁实时输入热插拔通道接收端。
+    pub fn with_live_input_rx(mut self, rx: LiveInputSwapRx) -> Self {
+        self.live_input_rx = Some(rx);
+        self
+    }
+
+    /// 直接挂载/替换实时输入消费者（主要用于离线单测或非热插拔场景）。
+    pub fn set_live_input_consumer(&mut self, consumer: Option<LiveInputConsumer>) {
+        self.live_input = consumer;
+    }
+
+    /// 块边界无锁检查是否有新的实时输入挂载或卸载指令（零分配、零释放）。
+    #[inline]
+    fn poll_live_input_swap(&mut self) {
+        if let Some(ref rx) = self.live_input_rx {
+            let _ = rx.poll_swap(&mut self.live_input);
+        }
+    }
+
+    /// 按无锁路由矩阵将解交错实时输入写入各声源块缓冲（零堆分配，带 5 ms 平滑增益斜坡）。
+    fn fill_live_routed_buffers(
+        live_in_bufs: &[Vec<f32>],
+        in_channels: usize,
+        n_sources: usize,
+        playing: bool,
+        block: usize,
+        out_bufs: &mut [Vec<f32>],
+        src_gains: &mut [f32; MAX_LIVE_SOURCES],
+        controls: &RealtimeControls,
+        ramp_step: f32,
+    ) {
+        let active_n = n_sources.min(MAX_LIVE_SOURCES);
+        for si in 0..active_n {
+            let target_sg = if playing {
+                controls.source_gain_linear(si)
+            } else {
+                0.0
+            };
+            let dst = &mut out_bufs[si];
+            if let Some(ch) = controls.channel_route(si) {
+                let ch_idx = ch as usize;
+                if ch_idx < in_channels {
+                    let src = &live_in_bufs[ch_idx];
+                    for k in 0..block {
+                        src_gains[si] = approach(src_gains[si], target_sg, ramp_step);
+                        dst[k] = src[k] * src_gains[si];
+                    }
+                    continue;
+                }
+            }
+            dst.fill(0.0);
+            src_gains[si] = approach(src_gains[si], target_sg, ramp_step * block as f32);
+        }
+    }
+
     /// 块边界检查并启动无锁引擎热切换（音频线程不分配、不释放旧引擎）。
     fn poll_engine_swap(&mut self) {
         if self.fading_out.is_some() {
@@ -1333,6 +1445,7 @@ impl RealtimeCallback {
 
     /// 渲染下一个固定块长的双耳音频（全程零堆分配）。
     fn render_next_block(&mut self) {
+        self.poll_live_input_swap();
         self.poll_engine_swap();
 
         let looping = self.controls.is_looping();
@@ -1354,7 +1467,31 @@ impl RealtimeCallback {
         let n_src = self.engine.num_sources().min(MAX_LIVE_SOURCES);
 
         let prev_read_pos = self.read_pos;
-        if playing || self.current_play_gain > 0.0 {
+        let using_live_input = self.controls.is_live_input_enabled() && self.live_input.is_some();
+        let mut live_in_ch = 0usize;
+        if using_live_input {
+            if let Some(cons) = self.live_input.as_mut() {
+                live_in_ch = cons.channels().min(MAX_LIVE_SOURCES);
+                let pulled = cons.pull_block_deinterleaved(&mut self.live_in_bufs, self.block);
+                if pulled && (playing || self.current_play_gain > 0.0) {
+                    Self::fill_live_routed_buffers(
+                        &self.live_in_bufs,
+                        live_in_ch,
+                        n_src,
+                        playing,
+                        self.block,
+                        &mut self.in_bufs,
+                        &mut self.current_src_gains,
+                        &self.controls,
+                        ramp_step,
+                    );
+                } else {
+                    for si in 0..n_src {
+                        self.in_bufs[si].fill(0.0);
+                    }
+                }
+            }
+        } else if playing || self.current_play_gain > 0.0 {
             let (next_pos, zeros) = Self::fill_track_buffers(
                 &self.tracks,
                 n_src,
@@ -1452,7 +1589,29 @@ impl RealtimeCallback {
             let old_payload = self.fading_out.as_mut().unwrap();
             let old_n = old_payload.engine.num_sources().min(MAX_LIVE_SOURCES);
             let mut old_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
-            if let Some(ref old_tracks) = old_payload.tracks {
+            if using_live_input {
+                if old_n > n_src {
+                    let mut tmp_gains = self.current_src_gains;
+                    Self::fill_live_routed_buffers(
+                        &self.live_in_bufs,
+                        live_in_ch,
+                        old_n,
+                        playing,
+                        self.block,
+                        &mut self.old_in_bufs,
+                        &mut tmp_gains,
+                        &self.controls,
+                        ramp_step,
+                    );
+                    for i in 0..old_n {
+                        old_refs[i] = &self.old_in_bufs[i];
+                    }
+                } else {
+                    for i in 0..old_n {
+                        old_refs[i] = &self.in_bufs[i];
+                    }
+                }
+            } else if let Some(ref old_tracks) = old_payload.tracks {
                 let mut tmp_gains = self.current_src_gains;
                 Self::fill_track_buffers(
                     old_tracks,
@@ -1515,7 +1674,29 @@ impl RealtimeCallback {
             if let Some(old_payload) = self.fading_out.as_mut() {
                 let old_n = old_payload.engine.num_sources().min(MAX_LIVE_SOURCES);
                 let mut old_refs: [&[f32]; MAX_LIVE_SOURCES] = [&[]; MAX_LIVE_SOURCES];
-                if let Some(ref old_tracks) = old_payload.tracks {
+                if using_live_input {
+                    if old_n > n_src {
+                        let mut tmp_gains = self.current_src_gains;
+                        Self::fill_live_routed_buffers(
+                            &self.live_in_bufs,
+                            live_in_ch,
+                            old_n,
+                            playing,
+                            self.block,
+                            &mut self.old_in_bufs,
+                            &mut tmp_gains,
+                            &self.controls,
+                            ramp_step,
+                        );
+                        for i in 0..old_n {
+                            old_refs[i] = &self.old_in_bufs[i];
+                        }
+                    } else {
+                        for i in 0..old_n {
+                            old_refs[i] = &self.in_bufs[i];
+                        }
+                    }
+                } else if let Some(ref old_tracks) = old_payload.tracks {
                     let mut tmp_gains = self.current_src_gains;
                     Self::fill_track_buffers(
                         old_tracks,
@@ -1715,9 +1896,14 @@ pub enum PoseDriver {
     Replay(crate::pose::ReplayPose),
     /// 从标准输入实时读取 JSONL 行（兼容旧版，可对接外部 USB/IMU/AirPods 桥接进程）。
     StdinJsonl,
-    /// 开放可拓展头追配置驱动（RP2040 串口 / `.bin` 回放 / 开放 JSONL / 未来 AirPods Pro 等，
+    /// 开放可拓展头追配置驱动（RP2040 串口 / `.bin` 回放 / 开放 JSONL / OpenTrack UDP 等，
     /// 统一走 `TrackerProcessor` 标定、三轴零偏跟踪、重锚与降级保护）。
     Tracker(crate::tracker::TrackerConfig),
+    /// OpenTrack 标准 UDP 6DoF 头追驱动（默认 `127.0.0.1:4242`，兼容 AITrack / SmoothTrack / OpenSeeFace / TrackIR）。
+    OpenTrackUdp {
+        bind_addr: String,
+        config: Option<crate::tracker::TrackerConfig>,
+    },
     /// 宿主外部驱动（供 Bevy 等 GUI 鼠标环视/自定义位姿通过 `SpatialSession::set_external_pose` 实时写入）。
     External,
 }
@@ -1746,6 +1932,112 @@ pub mod cpal_out {
         pub is_default: bool,
         pub default_fs: u32,
         pub channels: u16,
+    }
+
+    /// 已发现的实时音频输入设备摘要（支持 VB-Cable / BlackHole 16ch / PipeWire / 麦克风等）。
+    #[derive(Debug, Clone)]
+    pub struct InputDeviceInfo {
+        pub name: String,
+        pub max_channels: usize,
+        pub default_fs: f64,
+        pub is_default: bool,
+    }
+
+    /// 枚举当前系统可用的音频输入设备。
+    pub fn list_input_devices() -> Vec<InputDeviceInfo> {
+        let host = cpal::default_host();
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
+        let Ok(devices) = host.input_devices() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for d in devices {
+            let name = d.name().unwrap_or_else(|_| "<unknown>".into());
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            let default_cfg = d.default_input_config().ok();
+            let mut max_channels = default_cfg
+                .as_ref()
+                .map(|c| c.channels() as usize)
+                .unwrap_or(0);
+            let mut default_fs = default_cfg
+                .as_ref()
+                .map(|c| c.sample_rate().0 as f64)
+                .unwrap_or(48_000.0);
+            if let Ok(ranges) = d.supported_input_configs() {
+                for r in ranges {
+                    max_channels = max_channels.max(r.channels() as usize);
+                    if default_cfg.is_none() {
+                        default_fs = r.max_sample_rate().0 as f64;
+                    }
+                }
+            }
+            if max_channels > 0 {
+                out.push(InputDeviceInfo {
+                    name,
+                    max_channels,
+                    default_fs,
+                    is_default,
+                });
+            }
+        }
+        out
+    }
+
+    /// 打开指定（或默认）音频输入设备并返回 `(Device, InputDeviceInfo)`。
+    pub fn select_input_device(
+        name_substr: Option<&str>,
+    ) -> Result<(cpal::Device, InputDeviceInfo), String> {
+        let host = cpal::default_host();
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
+        let device = match name_substr {
+            Some(q) if !q.is_empty() => {
+                let q_low = q.to_ascii_lowercase();
+                let mut found = None;
+                for d in host
+                    .input_devices()
+                    .map_err(|e| format!("枚举输入设备失败: {e}"))?
+                {
+                    if let Ok(n) = d.name() {
+                        if n.to_ascii_lowercase().contains(&q_low) {
+                            found = Some(d);
+                            break;
+                        }
+                    }
+                }
+                found.ok_or_else(|| format!("找不到名称包含 {q:?} 的音频输入设备"))?
+            }
+            _ => host
+                .default_input_device()
+                .ok_or_else(|| "系统没有默认音频输入设备".to_string())?,
+        };
+        let name = device.name().unwrap_or_else(|_| "<unknown>".into());
+        let is_default = default_name.as_deref() == Some(name.as_str());
+        let default_cfg = device.default_input_config().ok();
+        let mut max_channels = default_cfg
+            .as_ref()
+            .map(|c| c.channels() as usize)
+            .unwrap_or(0);
+        let default_fs = default_cfg
+            .as_ref()
+            .map(|c| c.sample_rate().0 as f64)
+            .unwrap_or(48_000.0);
+        if let Ok(ranges) = device.supported_input_configs() {
+            for r in ranges {
+                max_channels = max_channels.max(r.channels() as usize);
+            }
+        }
+        if max_channels == 0 {
+            return Err(format!("输入设备 `{name}` 不支持任何可用输入通道"));
+        }
+        Ok((
+            device,
+            InputDeviceInfo {
+                name,
+                max_channels,
+                default_fs,
+                is_default,
+            },
+        ))
     }
 
     /// 枚举当前系统可用的音频输出设备。
@@ -1959,22 +2251,35 @@ pub mod cpal_out {
                     ..
                 })
         );
-        // 若为流式 Tracker 后端，在启动音频流前先行打开设备/文件，确保串口/文件错误立即暴露
+        // 若为流式 Tracker 后端，在启动音频流前先行打开设备/文件，确保串口/文件/端口错误立即暴露
         let preopened_tracker = match &driver {
             PoseDriver::Tracker(tcfg) => match &tcfg.backend {
                 crate::tracker::BackendConfig::Rp2040Serial { .. }
                 | crate::tracker::BackendConfig::Rp2040Bin { .. }
-                | crate::tracker::BackendConfig::JsonlStdin => {
+                | crate::tracker::BackendConfig::JsonlStdin
+                | crate::tracker::BackendConfig::OpenTrackUdp { .. } => {
                     let backend = crate::imu_serial::open_backend(&tcfg.backend)?;
                     let (proc, handle) = crate::tracker::TrackerProcessor::new(tcfg.clone());
                     Some((backend, proc, handle))
                 }
                 _ => None,
             },
+            PoseDriver::OpenTrackUdp { bind_addr, config } => {
+                let mut tcfg = config.clone().unwrap_or_default();
+                tcfg.backend = crate::tracker::BackendConfig::OpenTrackUdp {
+                    bind_addr: bind_addr.clone(),
+                };
+                let backend = crate::imu_serial::open_backend(&tcfg.backend)?;
+                let (proc, handle) = crate::tracker::TrackerProcessor::new(tcfg);
+                Some((backend, proc, handle))
+            }
             _ => None,
         };
         let save_cal_path = match &driver {
             PoseDriver::Tracker(tcfg) => tcfg.save_calibration_on_exit.clone(),
+            PoseDriver::OpenTrackUdp { config, .. } => {
+                config.as_ref().and_then(|c| c.save_calibration_on_exit.clone())
+            }
             _ => None,
         };
         let tracker_handle = preopened_tracker.as_ref().map(|(_, _, h)| h.clone());
@@ -1993,16 +2298,24 @@ pub mod cpal_out {
                     match backend.poll(Duration::from_millis(50), &mut events) {
                         Ok(false) => break,
                         Ok(true) => {
-                            if events.is_empty() {
+                            let mut got_motion = false;
+                            for ev in events.drain(..) {
+                                if matches!(
+                                    ev,
+                                    crate::tracker::TrackerEvent::RawImu { .. }
+                                        | crate::tracker::TrackerEvent::FusedPose { .. }
+                                ) {
+                                    got_motion = true;
+                                }
+                                if let Some(stamp) = proc.process_event(ev) {
+                                    let _ = pose_tx.try_push(stamp);
+                                }
+                            }
+                            if got_motion {
+                                last_event_at = Instant::now();
+                            } else {
                                 let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
                                 let _ = proc.tick_silence(silence_ms);
-                            } else {
-                                last_event_at = Instant::now();
-                                for ev in events.drain(..) {
-                                    if let Some(stamp) = proc.process_event(ev) {
-                                        let _ = pose_tx.try_push(stamp);
-                                    }
-                                }
                             }
                         }
                         Err(_) => {
@@ -2021,7 +2334,7 @@ pub mod cpal_out {
                     let _ = pose_tx.try_push(PoseStamp { t_us: 0, q });
                     pose_tx.dropped_count()
                 }
-                PoseDriver::External => {
+                PoseDriver::External | PoseDriver::OpenTrackUdp { .. } => {
                     let _ = pose_tx.try_push(PoseStamp {
                         t_us: 0,
                         q: init_pose,

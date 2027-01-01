@@ -242,6 +242,11 @@ pub enum BackendConfig {
     /// - 原始 6 轴 IMU：`{"t_us":123,"accel_g":[ax,ay,az],"gyro_dps":[gx,gy,gz]}`（可选 `"temp_c":25.0`）
     /// - 控制命令：`{"cmd":"recenter"|"calibrate_bias"|"calibrate_mount"|"freeze"|"unfreeze"}`
     JsonlStdin,
+    /// OpenTrack 标准 UDP 6DoF 协议（48 字节小端 `6 × f64`，默认监听 `127.0.0.1:4242`）。
+    OpenTrackUdp {
+        #[serde(default = "default_opentrack_addr")]
+        bind_addr: String,
+    },
     /// JSONL 离线位姿轨迹文件回放。
     ReplayJsonl { path: String },
     /// 合成匀速水平旋转（deg/s，开发听感验证用）。
@@ -259,6 +264,9 @@ pub enum BackendConfig {
 
 fn default_auto_port() -> String {
     "auto".into()
+}
+fn default_opentrack_addr() -> String {
+    "127.0.0.1:4242".into()
 }
 fn default_true() -> bool {
     true
@@ -532,6 +540,17 @@ pub struct TrackerProcessor {
 
 impl TrackerProcessor {
     pub fn new(cfg: TrackerConfig) -> (Self, TrackerHandle) {
+        let q_init = Quat::from_ypr_deg(cfg.reference_yaw_deg, 0.0, 0.0);
+        let atomic_pose = Arc::new(AtomicPose::new(PoseStamp { t_us: 0, q: q_init }));
+        Self::new_with_atomic_pose(cfg, atomic_pose)
+    }
+
+    /// 复用既有共享 [`AtomicPose`] 槽构造处理器（供 `SpatialSession::switch_pose_driver`
+    /// 在热切换头追驱动时保持 GUI/后台重建线程所持 `Arc<AtomicPose>` 连续有效）。
+    pub fn new_with_atomic_pose(
+        cfg: TrackerConfig,
+        atomic_pose: Arc<AtomicPose>,
+    ) -> (Self, TrackerHandle) {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let mut init_snap = TrackerSnapshot::default();
         init_snap.calibration = cfg.calibration.clone();
@@ -539,7 +558,7 @@ impl TrackerProcessor {
         let q_init = Quat::from_ypr_deg(cfg.reference_yaw_deg, 0.0, 0.0);
         init_snap.quat_wxyz = [q_init.w, q_init.x, q_init.y, q_init.z];
         let snapshot = Arc::new(Mutex::new(init_snap));
-        let atomic_pose = Arc::new(AtomicPose::new(PoseStamp { t_us: 0, q: q_init }));
+        atomic_pose.store(PoseStamp { t_us: 0, q: q_init });
 
         let fusion = Fusion::new(FusionConfig {
             accel_tilt_tau_s: cfg.accel_tilt_tau_s,
@@ -1355,6 +1374,100 @@ mod tests {
         assert!(
             last_y.abs() <= 1.5,
             "抬头平视稳定后应平滑回中至死区内，实得 yaw={last_y:.2}°"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opentrack_udp_packet_decodes_pose_and_respects_stop() {
+        use std::net::UdpSocket;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        use crate::imu_serial::OpenTrackUdpBackend;
+
+        let mut backend =
+            OpenTrackUdpBackend::bind("127.0.0.1:0").expect("bind ephemeral OpenTrack UDP port");
+        let target_addr = backend.local_addr();
+
+        let cfg = TrackerConfig {
+            backend: BackendConfig::OpenTrackUdp {
+                bind_addr: target_addr.to_string(),
+            },
+            output_hz: 1000.0,
+            freshness_timeout_ms: 200.0,
+            ..Default::default()
+        };
+        let (mut proc, handle) = TrackerProcessor::new(cfg);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let join = std::thread::spawn(move || {
+            let mut events = Vec::with_capacity(16);
+            while !stop_bg.load(Ordering::Acquire) {
+                events.clear();
+                let keep = backend
+                    .poll(Duration::from_millis(20), &mut events)
+                    .expect("OpenTrack UDP poll");
+                if !keep {
+                    break;
+                }
+                for ev in events.drain(..) {
+                    let _ = proc.process_event(ev);
+                }
+            }
+            proc.publish_snapshot();
+        });
+
+        // 构造标准 OpenTrack 48 字节小端 6×f64 包：
+        // OpenTrack: yaw=-30°(左转), pitch=-15°(低头), roll=+8°(右歪)
+        // ⇒ RART Z-up: yaw=+30°, pitch=+15°, roll=+8°
+        let pkt_vals = [10.0f64, 5.0, -20.0, -30.0, -15.0, 8.0];
+        let mut pkt = [0u8; 48];
+        for (i, v) in pkt_vals.iter().enumerate() {
+            pkt[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind UDP sender");
+
+        // 发多帧（首帧建基准 STATIC，后续帧进入 TRACKING）
+        for _ in 0..6 {
+            sender.send_to(&pkt, target_addr).expect("send OpenTrack pkt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut matched = false;
+        while Instant::now() < deadline {
+            let q = handle.latest_pose().q;
+            let (y, p, r) = q.to_ypr_deg();
+            if (y - 30.0).abs() < 0.05 && (p - 15.0).abs() < 0.05 && (r - 8.0).abs() < 0.05 {
+                matched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got = handle.latest_pose().q.to_ypr_deg();
+        assert!(
+            matched,
+            "OpenTrack UDP 应解码为 RART (+30°, +15°, +8°)，实得 {:?}",
+            got
+        );
+
+        let snap = handle.snapshot();
+        assert!(
+            snap.telemetry.connected && snap.telemetry.samples >= 1,
+            "OpenTrack UDP 遥测应已连接并计数: {:?}",
+            snap.telemetry
+        );
+
+        // 验证停机标志能在读超时（≤20 ms）内快速优雅退出，不阻塞死等
+        let t_stop = Instant::now();
+        stop.store(true, Ordering::Release);
+        join.join().expect("OpenTrack thread should exit cleanly");
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(500),
+            "OpenTrack UDP 线程停机过慢: {:?}",
+            t_stop.elapsed()
         );
     }
 }

@@ -17,6 +17,7 @@
 pub mod calibration;
 pub mod engine;
 pub mod imu_serial;
+pub mod live_input;
 pub mod pose;
 pub mod realtime;
 pub mod scene;
@@ -33,9 +34,16 @@ pub use engine::{
     align_band_t60, align_bands, BinauralEngine, Diag, EarlyMoveSnapshot, EarlyTapDto,
     MultiSourceEngine, RenderProfile, RoomAcousticsCache,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use imu_serial::OpenTrackUdpBackend;
 pub use imu_serial::{
-    autodetect_rp2040_port, list_serial_candidates, open_backend, JsonlStdinBackend,
-    Rp2040BinBackend, Rp2040SerialBackend,
+    autodetect_rp2040_port, list_serial_candidates, list_serial_ports, open_backend,
+    parse_opentrack_udp_packet, JsonlStdinBackend, Rp2040BinBackend, Rp2040SerialBackend,
+};
+pub use live_input::{
+    live_input_channel, live_input_channel_with_capacity, live_input_swap_channel,
+    LiveInputConsumer, LiveInputProducer, LiveInputStats, LiveInputSwapRx, LiveInputSwapTx,
+    LIVE_INPUT_CAPACITY_FRAMES, LIVE_INPUT_DEFAULT_TARGET_FILL,
 };
 pub use pose::{PoseFrame, PoseSource, ReplayPose, StaticPose};
 pub use realtime::{
@@ -49,7 +57,9 @@ pub use rart_core::render::split::{
 };
 pub use scene::{Scene, Source};
 #[cfg(all(feature = "realtime", not(target_arch = "wasm32")))]
-pub use session::live::{SpatialSession, SpatialSessionConfig};
+pub use session::live::{
+    list_input_devices, InputDeviceInfo, SpatialSession, SpatialSessionConfig,
+};
 pub use session::{SceneRebuildWorker, SceneUpdateRequest, TrackAudio};
 pub use tracker::{
     parse_tracker_jsonl_line, AtomicPose, AutoYawRecenterConfig, BackendConfig, BackendTelemetry,

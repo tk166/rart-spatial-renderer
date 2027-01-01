@@ -21,7 +21,7 @@ use rart_core::pose::math::Quat;
 use rart_core::render::directivity::Directivity;
 use rart_core::render::split::SourceDspSpec;
 
-use crate::engine::{MultiSourceEngine, RoomAcousticsCache};
+use crate::engine::{MultiSourceEngine, RenderProfile, RoomAcousticsCache};
 use crate::realtime::{
     resample_mono, AudioEngine, EngineSwapTx, HotSwapPayload, MAX_LIVE_SOURCES,
 };
@@ -158,6 +158,37 @@ impl SceneRebuildWorker {
         swap_tx: EngineSwapTx,
         atomic_pose: Option<Arc<AtomicPose>>,
     ) -> Self {
+        Self::spawn_with_dsp_pose_and_profile(
+            bundle,
+            hrtf_at_fs,
+            initial_scene,
+            initial_dirs,
+            initial_dsp,
+            fs,
+            block,
+            swap_tx,
+            atomic_pose,
+            None,
+        )
+    }
+
+    /// 启动带实时头姿预对齐与可选显式渲染档位的后台场景重建线程。
+    ///
+    /// 当 `profile` 为 `None` 时，自动按声源数采用 [`RenderProfile::adaptive`]
+    /// （`<= 4` 源原生逐反射 HRTF，`> 4` 源共享 FOA 早反 + 超低快路径）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_dsp_pose_and_profile(
+        bundle: Arc<Bundle>,
+        hrtf_at_fs: Arc<Map>,
+        initial_scene: Scene,
+        initial_dirs: Vec<(Directivity, [f64; 3])>,
+        initial_dsp: Vec<SourceDspSpec>,
+        fs: f64,
+        block: usize,
+        swap_tx: EngineSwapTx,
+        atomic_pose: Option<Arc<AtomicPose>>,
+        profile: Option<RenderProfile>,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<SceneUpdateRequest>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
@@ -186,6 +217,7 @@ impl SceneRebuildWorker {
                 last_rebuild_w,
                 last_err_w,
                 atomic_pose,
+                profile,
             );
         });
 
@@ -249,6 +281,7 @@ fn worker_loop(
     last_rebuild_us: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     atomic_pose: Option<Arc<AtomicPose>>,
+    explicit_profile: Option<RenderProfile>,
 ) {
     // 一次性预构建房间静态几何与平面组缓存，后续漫游听点重算提速 5–10×
     let room_cache = match RoomAcousticsCache::new(&bundle) {
@@ -324,10 +357,11 @@ fn worker_loop(
             .as_ref()
             .map(|ap| ap.load().q)
             .unwrap_or(Quat::IDENTITY);
+        let profile = explicit_profile.unwrap_or_else(|| RenderProfile::adaptive(n_src));
         #[cfg(not(target_arch = "wasm32"))]
         let t_rebuild = std::time::Instant::now();
         let build_res = if let Some(ref cache) = room_cache {
-            MultiSourceEngine::new_with_cache_dsp_and_pose(
+            MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
                 &bundle,
                 cache,
                 &cur_scene,
@@ -337,17 +371,23 @@ fn worker_loop(
                 &dir_refs,
                 &cur_dsp,
                 init_q,
+                profile,
             )
         } else {
-            MultiSourceEngine::new_with_sources_and_dsp(
-                &bundle,
-                &cur_scene,
-                &hrtf_at_fs,
-                fs,
-                block,
-                &dir_refs,
-                &cur_dsp,
-            )
+            RoomAcousticsCache::new(&bundle).and_then(|tmp_cache| {
+                MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
+                    &bundle,
+                    &tmp_cache,
+                    &cur_scene,
+                    &hrtf_at_fs,
+                    fs,
+                    block,
+                    &dir_refs,
+                    &cur_dsp,
+                    init_q,
+                    profile,
+                )
+            })
         };
         match build_res {
             Ok(engine) => {
@@ -388,7 +428,7 @@ pub mod live {
 
     use std::io::BufRead;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -398,18 +438,25 @@ pub mod live {
     use rart_core::pose::math::Quat;
     use rart_core::render::directivity::Directivity;
     use rart_core::render::split::SourceDspSpec;
-    use rart_core::runtime::{pose_channel, PoseStamp};
+    use rart_core::runtime::{pose_channel, PoseProducer, PoseStamp};
 
     use super::{SceneRebuildWorker, SceneUpdateRequest, TrackAudio};
-    use crate::engine::MultiSourceEngine;
+    use crate::engine::{MultiSourceEngine, RenderProfile};
+    use crate::live_input::{
+        live_input_channel, live_input_swap_channel, LiveInputStats, LiveInputSwapTx,
+    };
     use crate::pose::PoseSource;
-    use crate::realtime::cpal_out::{select_output_device, PlaySummary};
+    pub use crate::realtime::cpal_out::{list_input_devices, InputDeviceInfo};
+    use crate::realtime::cpal_out::{select_input_device, select_output_device, PlaySummary};
     use crate::realtime::{
         engine_swap_channel, parse_pose_jsonl_line, resample_mono, AudioEngine, PoseDriver,
         RealtimeCallback, RealtimeConfig, RealtimeControls, RealtimeStats, MAX_LIVE_SOURCES,
     };
     use crate::scene::Scene;
-    use crate::tracker::{AtomicPose, BackendConfig, TrackerHandle, TrackerProcessor};
+    use crate::tracker::{
+        AtomicPose, BackendConfig, HeadTrackerBackend, TrackerEvent, TrackerHandle,
+        TrackerProcessor,
+    };
 
     /// [`SpatialSession::start`] 启动配置。
     pub struct SpatialSessionConfig {
@@ -431,13 +478,447 @@ pub mod live {
         pub block: usize,
         /// 实时回调基础配置（位姿缓冲、限速、初始增益、循环与尾排空）。
         pub realtime: RealtimeConfig,
-        /// 位姿驱动源（静止 / 旋转 / 回放 / RP2040 串口 / 开放 JSONL 等）。
+        /// 位姿驱动源（静止 / 旋转 / 回放 / RP2040 串口 / OpenTrack UDP / 开放 JSONL 等）。
         pub driver: PoseDriver,
+    }
+
+    struct PreparedTracker {
+        backend: Box<dyn HeadTrackerBackend>,
+        proc: TrackerProcessor,
+        handle: TrackerHandle,
+        save_cal_on_exit: Option<String>,
+    }
+
+    fn prepare_streaming_tracker(
+        driver: &PoseDriver,
+        atomic_pose: &Arc<AtomicPose>,
+    ) -> Result<Option<PreparedTracker>, String> {
+        match driver {
+            PoseDriver::Tracker(tcfg) => match &tcfg.backend {
+                BackendConfig::Rp2040Serial { .. }
+                | BackendConfig::Rp2040Bin { .. }
+                | BackendConfig::JsonlStdin
+                | BackendConfig::OpenTrackUdp { .. } => {
+                    let backend = crate::imu_serial::open_backend(&tcfg.backend)?;
+                    let (proc, handle) = TrackerProcessor::new_with_atomic_pose(
+                        tcfg.clone(),
+                        Arc::clone(atomic_pose),
+                    );
+                    Ok(Some(PreparedTracker {
+                        backend,
+                        proc,
+                        handle,
+                        save_cal_on_exit: tcfg.save_calibration_on_exit.clone(),
+                    }))
+                }
+                _ => Ok(None),
+            },
+            PoseDriver::OpenTrackUdp { bind_addr, config } => {
+                let mut tcfg = config.clone().unwrap_or_default();
+                tcfg.backend = BackendConfig::OpenTrackUdp {
+                    bind_addr: bind_addr.clone(),
+                };
+                let backend = crate::imu_serial::open_backend(&tcfg.backend)?;
+                let save_cal_on_exit = tcfg.save_calibration_on_exit.clone();
+                let (proc, handle) =
+                    TrackerProcessor::new_with_atomic_pose(tcfg, Arc::clone(atomic_pose));
+                Ok(Some(PreparedTracker {
+                    backend,
+                    proc,
+                    handle,
+                    save_cal_on_exit,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn spawn_pose_producer(
+        driver: PoseDriver,
+        preopened: Option<(Box<dyn HeadTrackerBackend>, TrackerProcessor)>,
+        mut pose_tx: PoseProducer,
+        stop_prod: Arc<AtomicBool>,
+        atomic_pose_prod: Arc<AtomicPose>,
+        started_at: Instant,
+    ) -> JoinHandle<(PoseProducer, u64)> {
+        std::thread::spawn(move || {
+            let start_dropped = pose_tx.dropped_count();
+            if let Some((mut backend, mut proc)) = preopened {
+                let mut events = Vec::with_capacity(64);
+                let mut last_event_at = Instant::now();
+                while !stop_prod.load(Ordering::Acquire) {
+                    events.clear();
+                    match backend.poll(Duration::from_millis(20), &mut events) {
+                        Ok(false) => break,
+                        Ok(true) => {
+                            let mut got_motion = false;
+                            for ev in events.drain(..) {
+                                if matches!(
+                                    ev,
+                                    TrackerEvent::RawImu { .. } | TrackerEvent::FusedPose { .. }
+                                ) {
+                                    got_motion = true;
+                                }
+                                if let Some(stamp) = proc.process_event(ev) {
+                                    let _ = pose_tx.try_push(stamp);
+                                }
+                            }
+                            if got_motion {
+                                last_event_at = Instant::now();
+                            } else {
+                                let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
+                                let _ = proc.tick_silence(silence_ms);
+                            }
+                        }
+                        Err(_) => {
+                            let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
+                            let _ = proc.tick_silence(silence_ms);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+                proc.publish_snapshot();
+                let delta = pose_tx.dropped_count().saturating_sub(start_dropped);
+                return (pose_tx, delta);
+            }
+
+            match driver {
+                PoseDriver::Static(q) => {
+                    let t_us = started_at.elapsed().as_micros() as u64;
+                    let stamp = PoseStamp { t_us, q };
+                    atomic_pose_prod.store(stamp);
+                    let _ = pose_tx.try_push(stamp);
+                }
+                PoseDriver::External => {
+                    while !stop_prod.load(Ordering::Acquire) {
+                        let t_us = started_at.elapsed().as_micros() as u64;
+                        let q = atomic_pose_prod.load().q;
+                        let _ = pose_tx.try_push(PoseStamp { t_us, q });
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                PoseDriver::OrbitDps(dps) => {
+                    while !stop_prod.load(Ordering::Acquire) {
+                        let t_us = started_at.elapsed().as_micros() as u64;
+                        let yaw_deg = dps * (t_us as f64 * 1e-6);
+                        let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
+                        let stamp = PoseStamp { t_us, q };
+                        atomic_pose_prod.store(stamp);
+                        let _ = pose_tx.try_push(stamp);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                PoseDriver::Replay(rp) => {
+                    let replay_start = Instant::now();
+                    while !stop_prod.load(Ordering::Acquire) {
+                        let t_rel = replay_start.elapsed().as_micros() as u64;
+                        let t_us = started_at.elapsed().as_micros() as u64;
+                        let f = rp.at(t_rel);
+                        let stamp = PoseStamp { t_us, q: f.q };
+                        atomic_pose_prod.store(stamp);
+                        let _ = pose_tx.try_push(stamp);
+                        if rp.finished(t_rel) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                PoseDriver::StdinJsonl => {
+                    let (line_tx, line_rx) = mpsc::channel::<Option<String>>();
+                    std::thread::spawn(move || {
+                        let stdin = std::io::stdin();
+                        let mut lock = stdin.lock();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match lock.read_line(&mut line) {
+                                Ok(0) | Err(_) => {
+                                    let _ = line_tx.send(None);
+                                    break;
+                                }
+                                Ok(_) => {
+                                    if line_tx.send(Some(line.clone())).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    while !stop_prod.load(Ordering::Acquire) {
+                        match line_rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(Some(l)) => {
+                                let l = l.trim();
+                                if l.is_empty() || l.starts_with('#') {
+                                    continue;
+                                }
+                                if let Ok(mut stamp) = parse_pose_jsonl_line(l) {
+                                    if stamp.t_us == 0 {
+                                        stamp.t_us = started_at.elapsed().as_micros() as u64;
+                                    }
+                                    atomic_pose_prod.store(stamp);
+                                    let _ = pose_tx.try_push(stamp);
+                                }
+                            }
+                            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        }
+                    }
+                }
+                PoseDriver::OpenTrackUdp { .. } => {}
+                PoseDriver::Tracker(tcfg) => match tcfg.backend {
+                    BackendConfig::Static {
+                        yaw_deg,
+                        pitch_deg,
+                        roll_deg,
+                    } => {
+                        let q = tcfg
+                            .calibration
+                            .apply_fused_pose(Quat::from_ypr_deg(yaw_deg, pitch_deg, roll_deg))
+                            .yaw_offset(tcfg.reference_yaw_deg);
+                        let t_us = started_at.elapsed().as_micros() as u64;
+                        let stamp = PoseStamp { t_us, q };
+                        atomic_pose_prod.store(stamp);
+                        let _ = pose_tx.try_push(stamp);
+                    }
+                    BackendConfig::Orbit { dps } => {
+                        while !stop_prod.load(Ordering::Acquire) {
+                            let t_us = started_at.elapsed().as_micros() as u64;
+                            let yaw_deg = tcfg.reference_yaw_deg + dps * (t_us as f64 * 1e-6);
+                            let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
+                            let stamp = PoseStamp { t_us, q };
+                            atomic_pose_prod.store(stamp);
+                            let _ = pose_tx.try_push(stamp);
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    BackendConfig::ReplayJsonl { ref path } => {
+                        if let Ok(rp) = crate::pose::ReplayPose::from_jsonl(path) {
+                            let replay_start = Instant::now();
+                            while !stop_prod.load(Ordering::Acquire) {
+                                let t_rel = replay_start.elapsed().as_micros() as u64;
+                                let t_us = started_at.elapsed().as_micros() as u64;
+                                let f = rp.at(t_rel);
+                                let q = tcfg
+                                    .calibration
+                                    .apply_fused_pose(f.q)
+                                    .yaw_offset(tcfg.reference_yaw_deg);
+                                let stamp = PoseStamp { t_us, q };
+                                atomic_pose_prod.store(stamp);
+                                let _ = pose_tx.try_push(stamp);
+                                if rp.finished(t_rel) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            let delta = pose_tx.dropped_count().saturating_sub(start_dropped);
+            (pose_tx, delta)
+        })
+    }
+
+    fn pick_input_stream_config(
+        device: &cpal::Device,
+        requested_channels: Option<usize>,
+        preferred_fs: f64,
+    ) -> Result<cpal::SupportedStreamConfig, String> {
+        let default_cfg = device.default_input_config().ok();
+        let target_ch = requested_channels
+            .map(|c| c.clamp(1, MAX_LIVE_SOURCES))
+            .unwrap_or_else(|| {
+                default_cfg
+                    .as_ref()
+                    .map(|c| (c.channels() as usize).clamp(1, MAX_LIVE_SOURCES))
+                    .unwrap_or(2)
+            });
+
+        let fmt_rank = |f: cpal::SampleFormat| -> u8 {
+            match f {
+                cpal::SampleFormat::F32 => 4,
+                cpal::SampleFormat::I32 => 3,
+                cpal::SampleFormat::I16 => 2,
+                cpal::SampleFormat::U16 => 1,
+                _ => 0,
+            }
+        };
+
+        let target_sr = preferred_fs.round().clamp(8_000.0, 384_000.0) as u32;
+        if let Ok(ranges) = device.supported_input_configs() {
+            let mut best: Option<(i64, cpal::SupportedStreamConfig)> = None;
+            for r in ranges {
+                let rank = fmt_rank(r.sample_format());
+                if rank == 0 {
+                    continue;
+                }
+                let ch = r.channels() as usize;
+                if ch == 0 || ch > MAX_LIVE_SOURCES {
+                    continue;
+                }
+                let min_sr = r.min_sample_rate().0;
+                let max_sr = r.max_sample_rate().0;
+                let chosen_sr = target_sr.clamp(min_sr, max_sr);
+                let exact_ch = if ch == target_ch { 10_000i64 } else { 0 };
+                let enough_ch = if ch >= target_ch { 2_000i64 } else { 0 };
+                let ch_dist = -((ch as i64 - target_ch as i64).abs() * 50);
+                let sr_match = if chosen_sr == target_sr { 1_000i64 } else { 0 };
+                let score = exact_ch + enough_ch + ch_dist + sr_match + (rank as i64 * 100);
+                let cfg = r.with_sample_rate(cpal::SampleRate(chosen_sr));
+                if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                    best = Some((score, cfg));
+                }
+            }
+            if let Some((_, cfg)) = best {
+                return Ok(cfg);
+            }
+        }
+
+        if let Some(def) = default_cfg {
+            if (def.channels() as usize) <= MAX_LIVE_SOURCES && fmt_rank(def.sample_format()) > 0 {
+                return Ok(def);
+            }
+        }
+        Err("输入设备没有可用的受支持流配置（支持 F32 / I32 / I16 / U16，通道 ≤ 24）".into())
+    }
+
+    /// 独立可测的位姿驱动生命周期与热切换控制器（供 [`SpatialSession`] 持有）。
+    struct PoseDriverController {
+        stop_flag: Arc<AtomicBool>,
+        prod_join: Option<JoinHandle<(PoseProducer, u64)>>,
+        pose_tx_spare: Option<PoseProducer>,
+        poses_dropped_accum: u64,
+        tracker_handle: Option<TrackerHandle>,
+        atomic_pose: Arc<AtomicPose>,
+        save_cal_on_exit: Option<String>,
+        started_at: Instant,
+    }
+
+    impl PoseDriverController {
+        fn start(
+            driver: PoseDriver,
+            pose_tx: PoseProducer,
+            atomic_pose: Arc<AtomicPose>,
+            started_at: Instant,
+        ) -> Result<Self, String> {
+            let prepared = prepare_streaming_tracker(&driver, &atomic_pose)?;
+            let (preopened_tracker, tracker_handle, save_cal_on_exit) = match prepared {
+                Some(p) => (Some((p.backend, p.proc)), Some(p.handle), p.save_cal_on_exit),
+                None => (None, None, None),
+            };
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let prod_join = spawn_pose_producer(
+                driver,
+                preopened_tracker,
+                pose_tx,
+                Arc::clone(&stop_flag),
+                Arc::clone(&atomic_pose),
+                started_at,
+            );
+            Ok(Self {
+                stop_flag,
+                prod_join: Some(prod_join),
+                pose_tx_spare: None,
+                poses_dropped_accum: 0,
+                tracker_handle,
+                atomic_pose,
+                save_cal_on_exit,
+                started_at,
+            })
+        }
+
+        /// 先释放旧驱动占用的独占资源（UDP 端口 / 串口句柄）并回收 `PoseProducer`，再打开新驱动；
+        /// 若新驱动打开失败，自动回退拉起 `External` 驱动保持会话存活与后续可切换，同时返回 `Err`。
+        fn switch(&mut self, driver: PoseDriver) -> Result<(), String> {
+            // 1. 先停并等待旧生产者线程退出，彻底释放独占端口/串口句柄
+            self.stop_flag.store(true, Ordering::Release);
+            let mut old_panicked = false;
+            if let Some(j) = self.prod_join.take() {
+                match j.join() {
+                    Ok((tx, dropped)) => {
+                        self.poses_dropped_accum =
+                            self.poses_dropped_accum.saturating_add(dropped);
+                        self.pose_tx_spare = Some(tx);
+                    }
+                    Err(_) => {
+                        old_panicked = true;
+                    }
+                }
+            }
+            if let (Some(path), Some(handle)) = (&self.save_cal_on_exit, &self.tracker_handle) {
+                let snap = handle.snapshot();
+                let _ = snap.calibration.to_json_file(path);
+            }
+            self.tracker_handle = None;
+            self.save_cal_on_exit = None;
+            // 始终复位为全新未停机标志，杜绝异常路径遗留 `stop_flag == true`
+            self.stop_flag = Arc::new(AtomicBool::new(false));
+
+            if old_panicked {
+                return Err("旧位姿生产者线程异常退出，位姿通道句柄不可恢复".into());
+            }
+            let Some(pose_tx) = self.pose_tx_spare.take() else {
+                return Err("无法回收位姿通道生产者句柄（通道已关闭或先前异常退出）".into());
+            };
+
+            // 2. 在旧资源完全释放后打开新后端；若失败则回退 `External` 保持会话活性
+            let prepared = match prepare_streaming_tracker(&driver, &self.atomic_pose) {
+                Ok(p) => p,
+                Err(e) => {
+                    let fallback_stop = Arc::new(AtomicBool::new(false));
+                    self.stop_flag = Arc::clone(&fallback_stop);
+                    self.prod_join = Some(spawn_pose_producer(
+                        PoseDriver::External,
+                        None,
+                        pose_tx,
+                        fallback_stop,
+                        Arc::clone(&self.atomic_pose),
+                        self.started_at,
+                    ));
+                    return Err(e);
+                }
+            };
+
+            // 3. 拉起新生产者线程（沿用同一个 `atomic_pose` 与 `started_at` 时基）
+            let (preopened_tracker, new_handle, new_save_cal) = match prepared {
+                Some(p) => (Some((p.backend, p.proc)), Some(p.handle), p.save_cal_on_exit),
+                None => (None, None, None),
+            };
+            self.tracker_handle = new_handle;
+            self.save_cal_on_exit = new_save_cal;
+            let new_stop = Arc::new(AtomicBool::new(false));
+            self.stop_flag = Arc::clone(&new_stop);
+            self.prod_join = Some(spawn_pose_producer(
+                driver,
+                preopened_tracker,
+                pose_tx,
+                new_stop,
+                Arc::clone(&self.atomic_pose),
+                self.started_at,
+            ));
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> u64 {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Some(j) = self.prod_join.take() {
+                if let Ok((tx, dropped)) = j.join() {
+                    self.poses_dropped_accum = self.poses_dropped_accum.saturating_add(dropped);
+                    self.pose_tx_spare = Some(tx);
+                }
+            }
+            if let (Some(path), Some(handle)) = (&self.save_cal_on_exit, &self.tracker_handle) {
+                let snap = handle.snapshot();
+                let _ = snap.calibration.to_json_file(path);
+            }
+            self.poses_dropped_accum
+        }
     }
 
     /// 面向 GUI 的非阻塞实时空间音频会话句柄。
     ///
-    /// 持有 `cpal::Stream`、位姿生产者线程与后台场景重建线程；
+    /// 持有 `cpal::Stream`（输出 + 可选实时多声道输入）、位姿生产者线程与后台场景重建线程；
     /// 销毁时自动停流、安全回收后台线程并按配置保存标定档案。
     pub struct SpatialSession {
         device_name: String,
@@ -445,21 +926,30 @@ pub mod live {
         engine_fs: f64,
         channels: usize,
         stream: Option<cpal::Stream>,
-        stop_flag: Arc<AtomicBool>,
-        prod_join: Option<JoinHandle<u64>>,
+        input_stream: Option<cpal::Stream>,
+        live_input_tx: LiveInputSwapTx,
+        live_input_stats: Option<Arc<LiveInputStats>>,
+        _input_err_count: Arc<AtomicU64>,
+        pose_driver: PoseDriverController,
         rebuild_worker: SceneRebuildWorker,
         controls: Arc<RealtimeControls>,
         stats: Arc<RealtimeStats>,
-        tracker_handle: Option<TrackerHandle>,
         atomic_pose: Arc<AtomicPose>,
-        save_cal_on_exit: Option<String>,
         started_at: Instant,
         _stream_err_count: Arc<AtomicU64>,
     }
 
     impl SpatialSession {
-        /// 打开音频设备、启动头追与后台重建线程并立即返回非阻塞会话句柄。
+        /// 打开音频设备、启动头追与后台重建线程并立即返回非阻塞会话句柄（默认启用 [`RenderProfile::adaptive`]）。
         pub fn start(cfg: SpatialSessionConfig) -> Result<Self, String> {
+            Self::start_with_profile(cfg, None)
+        }
+
+        /// 打开音频设备并可选指定显式 [`RenderProfile`]（`None` 时按声源数自动采用 [`RenderProfile::adaptive`]）。
+        pub fn start_with_profile(
+            cfg: SpatialSessionConfig,
+            profile: Option<RenderProfile>,
+        ) -> Result<Self, String> {
             let n_src = cfg.initial_scene.sources.len();
             if n_src == 0 || n_src > MAX_LIVE_SOURCES {
                 return Err(format!(
@@ -501,7 +991,8 @@ pub mod live {
                 init_dirs.iter().map(|(d, aim)| (d, *aim)).collect();
 
             let init_cache = crate::engine::RoomAcousticsCache::new(&cfg.bundle)?;
-            let engine = MultiSourceEngine::new_with_cache_dsp_and_pose(
+            let init_profile = profile.unwrap_or_else(|| RenderProfile::adaptive(n_src));
+            let engine = MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
                 &cfg.bundle,
                 &init_cache,
                 &cfg.initial_scene,
@@ -511,6 +1002,7 @@ pub mod live {
                 &dir_refs,
                 &init_dsp,
                 cfg.realtime.initial_pose,
+                init_profile,
             )?;
 
             let mut tracks_pcm: Vec<Vec<f32>> = cfg
@@ -522,39 +1014,25 @@ pub mod live {
                 tracks_pcm.push(Vec::new());
             }
 
-            let (mut pose_tx, pose_rx) = pose_channel(1024);
+            let (pose_tx, pose_rx) = pose_channel(1024);
             let (swap_tx, swap_rx) = engine_swap_channel();
+            let (live_input_tx, live_input_rx) = live_input_swap_channel();
             let stats = RealtimeStats::new();
             let controls = RealtimeControls::new(cfg.realtime.gain, cfg.realtime.looping);
 
-            // 若为流式 Tracker 后端，先打开硬件/文件以确保错误立刻返回
-            let preopened_tracker = match &cfg.driver {
-                PoseDriver::Tracker(tcfg) => match &tcfg.backend {
-                    BackendConfig::Rp2040Serial { .. }
-                    | BackendConfig::Rp2040Bin { .. }
-                    | BackendConfig::JsonlStdin => {
-                        let backend = crate::imu_serial::open_backend(&tcfg.backend)?;
-                        let (proc, handle) = TrackerProcessor::new(tcfg.clone());
-                        Some((backend, proc, handle))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let save_cal_on_exit = match &cfg.driver {
-                PoseDriver::Tracker(tcfg) => tcfg.save_calibration_on_exit.clone(),
-                _ => None,
-            };
-            let tracker_handle = preopened_tracker.as_ref().map(|(_, _, h)| h.clone());
-            let atomic_pose = tracker_handle
-                .as_ref()
-                .map(|h| h.atomic_pose())
-                .unwrap_or_else(|| {
-                    Arc::new(AtomicPose::new(PoseStamp {
-                        t_us: 0,
-                        q: cfg.realtime.initial_pose,
-                    }))
-                });
+            let atomic_pose = Arc::new(AtomicPose::new(PoseStamp {
+                t_us: 0,
+                q: cfg.realtime.initial_pose,
+            }));
+
+            let started_at = Instant::now();
+            // 若为流式 Tracker 后端，先打开硬件/文件/UDP 端口以确保错误立刻返回
+            let pose_driver = PoseDriverController::start(
+                cfg.driver,
+                pose_tx,
+                Arc::clone(&atomic_pose),
+                started_at,
+            )?;
 
             let mut cb = RealtimeCallback::new_live_with_output_fs(
                 AudioEngine::Multi(engine),
@@ -565,7 +1043,8 @@ pub mod live {
                 Arc::clone(&controls),
                 Some(swap_rx),
                 device_fs,
-            );
+            )
+            .with_live_input_rx(live_input_rx);
 
             let stream_cfg = cpal::StreamConfig {
                 channels: supported.channels(),
@@ -669,7 +1148,7 @@ pub mod live {
                 }
             };
 
-            let rebuild_worker = SceneRebuildWorker::spawn_with_dsp_and_pose(
+            let rebuild_worker = SceneRebuildWorker::spawn_with_dsp_pose_and_profile(
                 cfg.bundle,
                 hrtf_at_fs,
                 cfg.initial_scene,
@@ -679,160 +1158,8 @@ pub mod live {
                 block,
                 swap_tx,
                 Some(Arc::clone(&atomic_pose)),
+                profile,
             );
-
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_prod = Arc::clone(&stop_flag);
-            let atomic_pose_prod = Arc::clone(&atomic_pose);
-            let started_at = Instant::now();
-            let driver = cfg.driver;
-
-            let prod_join = std::thread::spawn(move || {
-                if let Some((mut backend, mut proc, _handle)) = preopened_tracker {
-                    let mut events = Vec::with_capacity(64);
-                    let mut last_event_at = Instant::now();
-                    while !stop_prod.load(Ordering::Acquire) {
-                        events.clear();
-                        match backend.poll(Duration::from_millis(50), &mut events) {
-                            Ok(false) => break,
-                            Ok(true) => {
-                                if events.is_empty() {
-                                    let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
-                                    let _ = proc.tick_silence(silence_ms);
-                                } else {
-                                    last_event_at = Instant::now();
-                                    for ev in events.drain(..) {
-                                        if let Some(stamp) = proc.process_event(ev) {
-                                            let _ = pose_tx.try_push(stamp);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                let silence_ms = last_event_at.elapsed().as_secs_f64() * 1e3;
-                                let _ = proc.tick_silence(silence_ms);
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                        }
-                    }
-                    proc.publish_snapshot();
-                    return pose_tx.dropped_count();
-                }
-
-                match driver {
-                    PoseDriver::Static(q) => {
-                        let stamp = PoseStamp { t_us: 0, q };
-                        atomic_pose_prod.store(stamp);
-                        let _ = pose_tx.try_push(stamp);
-                        pose_tx.dropped_count()
-                    }
-                    PoseDriver::External => {
-                        while !stop_prod.load(Ordering::Acquire) {
-                            let t_us = started_at.elapsed().as_micros() as u64;
-                            let q = atomic_pose_prod.load().q;
-                            let _ = pose_tx.try_push(PoseStamp { t_us, q });
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        pose_tx.dropped_count()
-                    }
-                    PoseDriver::OrbitDps(dps) => {
-                        while !stop_prod.load(Ordering::Acquire) {
-                            let t_us = started_at.elapsed().as_micros() as u64;
-                            let yaw_deg = dps * (t_us as f64 * 1e-6);
-                            let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
-                            let stamp = PoseStamp { t_us, q };
-                            atomic_pose_prod.store(stamp);
-                            let _ = pose_tx.try_push(stamp);
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        pose_tx.dropped_count()
-                    }
-                    PoseDriver::Replay(rp) => {
-                        while !stop_prod.load(Ordering::Acquire) {
-                            let t_us = started_at.elapsed().as_micros() as u64;
-                            let f = rp.at(t_us);
-                            let stamp = PoseStamp { t_us, q: f.q };
-                            atomic_pose_prod.store(stamp);
-                            let _ = pose_tx.try_push(stamp);
-                            if rp.finished(t_us) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        pose_tx.dropped_count()
-                    }
-                    PoseDriver::StdinJsonl => {
-                        let stdin = std::io::stdin();
-                        for line in stdin.lock().lines() {
-                            if stop_prod.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let Ok(l) = line else { break };
-                            let l = l.trim();
-                            if l.is_empty() || l.starts_with('#') {
-                                continue;
-                            }
-                            if let Ok(mut stamp) = parse_pose_jsonl_line(l) {
-                                if stamp.t_us == 0 {
-                                    stamp.t_us = started_at.elapsed().as_micros() as u64;
-                                }
-                                atomic_pose_prod.store(stamp);
-                                let _ = pose_tx.try_push(stamp);
-                            }
-                        }
-                        pose_tx.dropped_count()
-                    }
-                    PoseDriver::Tracker(tcfg) => match tcfg.backend {
-                        BackendConfig::Static {
-                            yaw_deg,
-                            pitch_deg,
-                            roll_deg,
-                        } => {
-                            let q = tcfg
-                                .calibration
-                                .apply_fused_pose(Quat::from_ypr_deg(yaw_deg, pitch_deg, roll_deg))
-                                .yaw_offset(tcfg.reference_yaw_deg);
-                            let stamp = PoseStamp { t_us: 0, q };
-                            atomic_pose_prod.store(stamp);
-                            let _ = pose_tx.try_push(stamp);
-                            pose_tx.dropped_count()
-                        }
-                        BackendConfig::Orbit { dps } => {
-                            while !stop_prod.load(Ordering::Acquire) {
-                                let t_us = started_at.elapsed().as_micros() as u64;
-                                let yaw_deg = tcfg.reference_yaw_deg + dps * (t_us as f64 * 1e-6);
-                                let q = Quat::from_ypr_deg(yaw_deg, 0.0, 0.0);
-                                let stamp = PoseStamp { t_us, q };
-                                atomic_pose_prod.store(stamp);
-                                let _ = pose_tx.try_push(stamp);
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            pose_tx.dropped_count()
-                        }
-                        BackendConfig::ReplayJsonl { ref path } => {
-                            if let Ok(rp) = crate::pose::ReplayPose::from_jsonl(path) {
-                                while !stop_prod.load(Ordering::Acquire) {
-                                    let t_us = started_at.elapsed().as_micros() as u64;
-                                    let f = rp.at(t_us);
-                                    let q = tcfg
-                                        .calibration
-                                        .apply_fused_pose(f.q)
-                                        .yaw_offset(tcfg.reference_yaw_deg);
-                                    let stamp = PoseStamp { t_us, q };
-                                    atomic_pose_prod.store(stamp);
-                                    let _ = pose_tx.try_push(stamp);
-                                    if rp.finished(t_us) {
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(2));
-                                }
-                            }
-                            pose_tx.dropped_count()
-                        }
-                        _ => pose_tx.dropped_count(),
-                    },
-                }
-            });
 
             stream
                 .play()
@@ -844,17 +1171,144 @@ pub mod live {
                 engine_fs,
                 channels,
                 stream: Some(stream),
-                stop_flag,
-                prod_join: Some(prod_join),
+                input_stream: None,
+                live_input_tx,
+                live_input_stats: None,
+                _input_err_count: Arc::new(AtomicU64::new(0)),
+                pose_driver,
                 rebuild_worker,
                 controls,
                 stats,
-                tracker_handle,
                 atomic_pose,
-                save_cal_on_exit,
                 started_at,
                 _stream_err_count: err_count,
             })
+        }
+
+        /// 启动或切换外置虚拟声卡/多声道音频设备实时捕获（经无锁 SPSC 环 + PI-ASRC 送入运行中回调，零中断）。
+        pub fn start_live_input(
+            &mut self,
+            device_name: Option<&str>,
+            requested_channels: Option<usize>,
+        ) -> Result<InputDeviceInfo, String> {
+            let (device, mut info) = select_input_device(device_name)?;
+            let supported =
+                pick_input_stream_config(&device, requested_channels, self.engine_fs)?;
+            let in_ch = (supported.channels() as usize).clamp(1, MAX_LIVE_SOURCES);
+            let in_fs = supported.sample_rate().0 as f64;
+
+            let (mut producer, consumer) = live_input_channel(in_ch, in_fs, self.engine_fs)?;
+            let in_stats = Arc::clone(consumer.stats());
+
+            let in_stream_cfg = cpal::StreamConfig {
+                channels: supported.channels(),
+                sample_rate: supported.sample_rate(),
+                buffer_size: cpal::BufferSize::Default,
+            };
+            let in_err_count = Arc::new(AtomicU64::new(0));
+            let in_err_cb = Arc::clone(&in_err_count);
+            let err_fn = move |_err: cpal::StreamError| {
+                in_err_cb.fetch_add(1, Ordering::Release);
+            };
+
+            let in_stream = match supported.sample_format() {
+                cpal::SampleFormat::F32 => device
+                    .build_input_stream(
+                        &in_stream_cfg,
+                        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                            producer.push_interleaved(data);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 F32 输入音频流失败: {e}"))?,
+                cpal::SampleFormat::I16 => device
+                    .build_input_stream(
+                        &in_stream_cfg,
+                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                            producer.push_interleaved_converted(data, |s| s as f32 / 32768.0);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 I16 输入音频流失败: {e}"))?,
+                cpal::SampleFormat::U16 => device
+                    .build_input_stream(
+                        &in_stream_cfg,
+                        move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                            producer.push_interleaved_converted(data, |s| {
+                                (s as f32 / 32767.5) - 1.0
+                            });
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 U16 输入音频流失败: {e}"))?,
+                cpal::SampleFormat::I32 => device
+                    .build_input_stream(
+                        &in_stream_cfg,
+                        move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                            producer.push_interleaved_converted(data, |s| {
+                                (s as f64 / 2_147_483_648.0) as f32
+                            });
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("建立 I32 输入音频流失败: {e}"))?,
+                other => {
+                    return Err(format!("不支持的输入设备采样格式: {other:?}"));
+                }
+            };
+
+            // 先停旧输入流再无锁挂接新消费者并启动新输入流
+            self.stop_live_input();
+            self.live_input_tx.attach(consumer);
+            self.controls.set_live_input_enabled(true);
+            if let Err(e) = in_stream.play() {
+                self.controls.set_live_input_enabled(false);
+                self.live_input_tx.detach();
+                in_stats.active.store(false, Ordering::Release);
+                return Err(format!("启动音频输入流失败: {e}"));
+            }
+            self.input_stream = Some(in_stream);
+            self.live_input_stats = Some(in_stats);
+            self._input_err_count = in_err_count;
+            info.default_fs = in_fs;
+            Ok(info)
+        }
+
+        /// 停止实时音频捕获输入并无缝回退至音轨播放模式（不中断输出流）。
+        pub fn stop_live_input(&mut self) {
+            self.controls.set_live_input_enabled(false);
+            drop(self.input_stream.take());
+            if let Some(st) = self.live_input_stats.take() {
+                st.active.store(false, Ordering::Release);
+            }
+            self.live_input_tx.detach();
+            self.live_input_tx.reclaim_garbage();
+        }
+
+        /// 获取当前运行中实时输入的无锁遥测句柄（未启用实时输入时返回 `None`）。
+        pub fn live_input_stats(&self) -> Option<Arc<LiveInputStats>> {
+            self.live_input_stats.clone()
+        }
+
+        /// 设置第 `src_idx` 个房间声源绑定的实时输入通道（`None` 静音/解绑）。
+        pub fn set_channel_route(&self, src_idx: usize, input_ch: Option<u8>) {
+            self.controls.set_channel_route(src_idx, input_ch);
+        }
+
+        /// 查询第 `src_idx` 个房间声源当前绑定的实时输入通道。
+        pub fn channel_route(&self, src_idx: usize) -> Option<u8> {
+            self.controls.channel_route(src_idx)
+        }
+
+        /// 运行期热切换头追驱动（`External` / `Rp2040Serial` / `OpenTrackUdp` / `Tracker` 等），
+        /// 全程不重启音频输出流：先停止旧驱动释放独占端口/串口，再打开新驱动；
+        /// 若新驱动打开失败，自动回退至 `External` 驱动保持会话存活并可继续切换。
+        pub fn switch_pose_driver(&mut self, driver: PoseDriver) -> Result<(), String> {
+            self.pose_driver.switch(driver)
         }
 
         pub fn device_name(&self) -> &str {
@@ -951,7 +1405,12 @@ pub mod live {
         }
 
         pub fn tracker(&self) -> Option<&TrackerHandle> {
-            self.tracker_handle.as_ref()
+            self.pose_driver.tracker_handle.as_ref()
+        }
+
+        /// 获取当前活跃流式头追后端的线程安全控制与遥测句柄（`tracker()` 的显式别名）。
+        pub fn tracker_handle(&self) -> Option<&TrackerHandle> {
+            self.pose_driver.tracker_handle.as_ref()
         }
 
         /// 零锁读取最新头追位姿四元数（供 Bevy 每帧驱动 3D 相机）。
@@ -991,25 +1450,17 @@ pub mod live {
         }
 
         fn shutdown_inner(&mut self) -> u64 {
-            self.stop_flag.store(true, Ordering::Release);
+            self.stop_live_input();
             drop(self.stream.take());
-            let dropped = self
-                .prod_join
-                .take()
-                .and_then(|j| j.join().ok())
-                .unwrap_or(0);
+            let dropped = self.pose_driver.shutdown();
             self.rebuild_worker.shutdown();
-            if let (Some(path), Some(handle)) = (&self.save_cal_on_exit, &self.tracker_handle) {
-                let snap = handle.snapshot();
-                let _ = snap.calibration.to_json_file(path);
-            }
             dropped
         }
 
         /// 优雅停止实时会话并返回本次播放汇总统计。
         pub fn stop(mut self) -> PlaySummary {
             let poses_dropped = self.shutdown_inner();
-            let tracker_snapshot = self.tracker_handle.as_ref().map(|h| h.snapshot());
+            let tracker_snapshot = self.pose_driver.tracker_handle.as_ref().map(|h| h.snapshot());
             PlaySummary {
                 device_name: self.device_name.clone(),
                 device_fs: self.device_fs,
@@ -1031,6 +1482,101 @@ pub mod live {
     impl Drop for SpatialSession {
         fn drop(&mut self) {
             let _ = self.shutdown_inner();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::UdpSocket;
+
+        use super::*;
+
+        fn send_opentrack_ypr(target: &str, yaw_ot: f64, pitch_ot: f64, roll_ot: f64) {
+            let vals = [0.0f64, 0.0, 0.0, yaw_ot, pitch_ot, roll_ot];
+            let mut pkt = [0u8; 48];
+            for (i, v) in vals.iter().enumerate() {
+                pkt[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+            }
+            let sender = UdpSocket::bind("127.0.0.1:0").expect("bind UDP sender");
+            for _ in 0..5 {
+                sender.send_to(&pkt, target).expect("send UDP packet");
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+
+        #[test]
+        fn switch_pose_driver_rebinds_opentrack_udp_same_port_and_recovers_on_error() {
+            // 申请一个空闲本地端口，随即释放供 OpenTrackUdp 绑定
+            let addr = {
+                let probe = UdpSocket::bind("127.0.0.1:0").expect("probe ephemeral port");
+                probe.local_addr().unwrap().to_string()
+            };
+
+            let (pose_tx, _pose_rx) = pose_channel(256);
+            let atomic_pose = Arc::new(AtomicPose::default());
+            let mut ctrl = PoseDriverController::start(
+                PoseDriver::OpenTrackUdp {
+                    bind_addr: addr.clone(),
+                    config: None,
+                },
+                pose_tx,
+                Arc::clone(&atomic_pose),
+                Instant::now(),
+            )
+            .expect("start OpenTrackUdp on ephemeral port");
+
+            // 1) 首轮接收 yaw_ot = -25° ⇒ RART yaw = +25°
+            send_opentrack_ypr(&addr, -25.0, 0.0, 0.0);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (atomic_pose.load().q.to_ypr_deg().0 - 25.0).abs() > 0.2
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                (atomic_pose.load().q.to_ypr_deg().0 - 25.0).abs() < 0.2,
+                "初始 OpenTrack 应收到 +25°，实得 {:?}",
+                atomic_pose.load().q.to_ypr_deg()
+            );
+
+            // 2) [M1] 在同一 UDP 端口上热切换至 OpenTrackUdp ⇒ 必须先停旧线程释放端口，再绑定成功
+            ctrl.switch(PoseDriver::OpenTrackUdp {
+                bind_addr: addr.clone(),
+                config: None,
+            })
+            .expect("re-binding OpenTrackUdp on the exact same port must succeed");
+
+            send_opentrack_ypr(&addr, 40.0, 0.0, 0.0); // yaw_ot = +40° ⇒ RART yaw = -40°
+            let deadline2 = Instant::now() + Duration::from_secs(2);
+            while (atomic_pose.load().q.to_ypr_deg().0 + 40.0).abs() > 0.2
+                && Instant::now() < deadline2
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                (atomic_pose.load().q.to_ypr_deg().0 + 40.0).abs() < 0.2,
+                "同端口重绑 OpenTrack 后应收到 -40°，实得 {:?}",
+                atomic_pose.load().q.to_ypr_deg()
+            );
+
+            // 3) 打开失败时必须返回 Err 且自动回退 External 保持会话存活与后续可再次切换
+            let err = ctrl.switch(PoseDriver::OpenTrackUdp {
+                bind_addr: "invalid-host-that-cannot-bind:99999".into(),
+                config: None,
+            });
+            assert!(err.is_err(), "非法绑定地址应返回 Err");
+            assert!(
+                !ctrl.stop_flag.load(Ordering::Acquire) && ctrl.prod_join.is_some(),
+                "失败后应回退至活跃 External 生产者而不遗留停机态"
+            );
+
+            // 4) 从回退态再次切回原 UDP 端口仍可正常工作
+            ctrl.switch(PoseDriver::OpenTrackUdp {
+                bind_addr: addr.clone(),
+                config: None,
+            })
+            .expect("should recover cleanly from External fallback back to OpenTrackUdp");
+            ctrl.shutdown();
         }
     }
 }
