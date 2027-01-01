@@ -10,7 +10,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use rart_core::bundle::{
     Bundle, Geometry, Manifest, Material, Materials, Poles, Topology, FORMAT_VERSION,
@@ -27,21 +27,29 @@ struct ThreadCountingAlloc;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static TL_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static TL_DEALLOCS: Cell<usize> = const { Cell::new(0) };
 }
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+fn reset_tl_alloc_counts() {
+    TL_ALLOCS.with(|c| c.set(0));
+    TL_DEALLOCS.with(|c| c.set(0));
+}
+
+fn tl_alloc_counts() -> (usize, usize) {
+    (TL_ALLOCS.with(|c| c.get()), TL_DEALLOCS.with(|c| c.get()))
+}
 
 unsafe impl GlobalAlloc for ThreadCountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.with(|c| c.get()) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            TL_ALLOCS.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if COUNTING.with(|c| c.get()) {
-            DEALLOCS.fetch_add(1, Ordering::Relaxed);
+            TL_DEALLOCS.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -172,8 +180,7 @@ fn realtime_callback_is_strictly_zero_alloc_under_rotation_and_odd_buffers() {
     }
 
     let host_sizes = [64usize, 137, 256, 480, 19, 512, 97, 300];
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     COUNTING.with(|c| c.set(true));
 
     let mut energy = 0.0f64;
@@ -200,8 +207,7 @@ fn realtime_callback_is_strictly_zero_alloc_under_rotation_and_odd_buffers() {
     }
 
     COUNTING.with(|c| c.set(false));
-    let allocs = ALLOCS.load(Ordering::SeqCst);
-    let deallocs = DEALLOCS.load(Ordering::SeqCst);
+    let (allocs, deallocs) = tl_alloc_counts();
 
     let poses = stats.poses_consumed.load(Ordering::Relaxed);
     let updates = stats.ir_updates.load(Ordering::Relaxed);
@@ -236,8 +242,7 @@ fn multi_source_shared_fdn_is_strictly_zero_alloc_under_rotation() {
         eng.render_block_into(&[&x0, &x1], Quat::IDENTITY, &mut ol, &mut or);
     }
 
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     COUNTING.with(|c| c.set(true));
 
     let mut energy = 0.0f64;
@@ -250,8 +255,7 @@ fn multi_source_shared_fdn_is_strictly_zero_alloc_under_rotation() {
     }
 
     COUNTING.with(|c| c.set(false));
-    let allocs = ALLOCS.load(Ordering::SeqCst);
-    let deallocs = DEALLOCS.load(Ordering::SeqCst);
+    let (allocs, deallocs) = tl_alloc_counts();
     assert_eq!(allocs, 0, "MultiSourceEngine 热路径发生 {allocs} 次堆分配！");
     assert_eq!(deallocs, 0, "MultiSourceEngine 热路径发生 {deallocs} 次堆释放！");
     assert!(energy > 1e-3, "MultiSourceEngine 输出不应为静音");
@@ -471,8 +475,7 @@ fn clock_sync_tracks_nonzero_imu_epoch_and_drift_zero_alloc() {
     }
 
     // 开启硬零分配监测，推进 0.5 秒（~188 块），IMU 时钟比音频时钟快 +100 ppm
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     COUNTING.with(|c| c.set(true));
 
     let total_blocks = 188usize;
@@ -488,8 +491,7 @@ fn clock_sync_tracks_nonzero_imu_epoch_and_drift_zero_alloc() {
     }
 
     COUNTING.with(|c| c.set(false));
-    let allocs = ALLOCS.load(Ordering::SeqCst);
-    let deallocs = DEALLOCS.load(Ordering::SeqCst);
+    let (allocs, deallocs) = tl_alloc_counts();
     assert_eq!(allocs, 0, "时钟同步热路径发生了 {allocs} 次堆分配");
     assert_eq!(deallocs, 0, "时钟同步热路径发生了 {deallocs} 次堆释放");
 
@@ -577,13 +579,13 @@ fn rp2040_real_capture_through_tracker_to_callback_is_zero_alloc() {
             recentered = true;
         }
         if pushed_now > 0 {
-            ALLOCS.store(0, Ordering::SeqCst);
-            DEALLOCS.store(0, Ordering::SeqCst);
+            reset_tl_alloc_counts();
             COUNTING.with(|c| c.set(true));
             cb.fill_interleaved(&mut buf, 2);
             COUNTING.with(|c| c.set(false));
-            max_allocs = max_allocs.max(ALLOCS.load(Ordering::SeqCst));
-            max_deallocs = max_deallocs.max(DEALLOCS.load(Ordering::SeqCst));
+            let (a, d) = tl_alloc_counts();
+            max_allocs = max_allocs.max(a);
+            max_deallocs = max_deallocs.max(d);
             total_audio_calls += 1;
         }
     }
@@ -692,8 +694,7 @@ fn clock_sync_recovers_from_1s_deadzone_step_and_timestamp_rewind_zero_alloc() {
         cb.fill_interleaved(&mut buf, 2);
     }
 
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     COUNTING.with(|c| c.set(true));
 
     // 1) 注入 +1.0 s 偏移（恰好落入旧代码 [0.5 s, 2.0 s] 永久失锁死区）并转头到 +60°
@@ -721,8 +722,9 @@ fn clock_sync_recovers_from_1s_deadzone_step_and_timestamp_rewind_zero_alloc() {
     let err_rewind = cb.current_pose().angle_to(Quat::from_ypr_deg(-45.0, 0.0, 0.0));
 
     COUNTING.with(|c| c.set(false));
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "时钟重锚/倒退恢复期间发生堆分配");
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "时钟重锚/倒退恢复期间发生堆释放");
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "时钟重锚/倒退恢复期间发生堆分配");
+    assert_eq!(deallocs, 0, "时钟重锚/倒退恢复期间发生堆释放");
     assert!(err_1s < 2.0, "1.0 s 死区跳变应恢复锁相跟踪 +60°，实测误差 {err_1s:.2}°");
     assert!(err_rewind < 2.0, "时间戳归零倒退应清空队列并跟踪 -45°，实测误差 {err_rewind:.2}°");
 }
@@ -792,8 +794,7 @@ fn moving_foa_snapshot_swap_is_zero_alloc_and_near_gain_is_stable() {
     oversized.sources_early[1].resize(1000, snap.sources_early[1][0].clone());
     assert!(!engine.apply_early_move_snapshot(&oversized, 0.01));
     assert!(!engine.is_early_fading());
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     COUNTING.with(|c| c.set(true));
     for listener in [[2., 1.6, 1.25], scene.listener] {
         engine.update_listener_live(listener);
@@ -805,8 +806,9 @@ fn moving_foa_snapshot_swap_is_zero_alloc_and_near_gain_is_stable() {
         assert!(!engine.is_early_fading());
     }
     COUNTING.with(|c| c.set(false));
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0);
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0);
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0);
+    assert_eq!(deallocs, 0);
     assert!(l.iter().chain(&r).all(|s| s.is_finite()));
 }
 
@@ -928,8 +930,7 @@ fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input()
 
     let n_blocks = 120usize;
     let audio_dur_s = (n_blocks * block) as f64 / fs;
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     let t_track = Instant::now();
     COUNTING.with(|c| c.set(true));
 
@@ -944,8 +945,9 @@ fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input()
 
     COUNTING.with(|c| c.set(false));
     let track_cpu_pct = t_track.elapsed().as_secs_f64() / audio_dur_s * 100.0;
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "12 声源音轨播放回调发生堆分配");
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "12 声源音轨播放回调发生堆释放");
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "12 声源音轨播放回调发生堆分配");
+    assert_eq!(deallocs, 0, "12 声源音轨播放回调发生堆释放");
     assert!(energy_track > 1e-3, "12 声源音轨输出不应静音");
 
     // ── B) 12 声源实时输入捕获 + 无锁热挂接 + 路由矩阵：零分配 + RT CPU ──
@@ -990,8 +992,7 @@ fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input()
     live_tx.attach(live_cons);
     controls.set_live_input_enabled(true);
 
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     let t_live = Instant::now();
     COUNTING.with(|c| c.set(true));
 
@@ -1007,8 +1008,9 @@ fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input()
 
     COUNTING.with(|c| c.set(false));
     let live_cpu_pct = t_live.elapsed().as_secs_f64() / audio_dur_s * 100.0;
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "12 声源实时输入热挂接与拉流发生堆分配");
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "12 声源实时输入热挂接与拉流发生堆释放");
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "12 声源实时输入热挂接与拉流发生堆分配");
+    assert_eq!(deallocs, 0, "12 声源实时输入热挂接与拉流发生堆释放");
     assert!(energy_live > 1e-3, "12 声源实时输入输出不应静音");
     assert_eq!(live_stats.underruns.load(Ordering::Relaxed), 0);
     assert_eq!(live_stats.overruns.load(Ordering::Relaxed), 0);
@@ -1016,13 +1018,13 @@ fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input()
     // 验证运行期无锁卸载实时输入也严格零分配/零释放（旧消费者由后台 reclaim_garbage 释放）
     live_tx.detach();
     controls.set_live_input_enabled(false);
-    ALLOCS.store(0, Ordering::SeqCst);
-    DEALLOCS.store(0, Ordering::SeqCst);
+    reset_tl_alloc_counts();
     COUNTING.with(|c| c.set(true));
     cb.fill_interleaved(&mut out, 2);
     COUNTING.with(|c| c.set(false));
-    assert_eq!(ALLOCS.load(Ordering::SeqCst), 0, "实时输入热卸载回调发生堆分配");
-    assert_eq!(DEALLOCS.load(Ordering::SeqCst), 0, "实时输入热卸载回调发生堆释放");
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "实时输入热卸载回调发生堆分配");
+    assert_eq!(deallocs, 0, "实时输入热卸载回调发生堆释放");
     assert!(live_tx.reclaim_garbage(), "后台应成功回收卸载的 LiveInputConsumer");
 
     println!(
@@ -1037,6 +1039,324 @@ fn twelve_source_7_1_4_48khz_zero_alloc_and_rt_cpu_budget_track_and_live_input()
         assert!(
             live_cpu_pct < 25.0,
             "12 声源实时输入 RT CPU 超标: {live_cpu_pct:.2}% >= 25%"
+        );
+    }
+}
+
+/// **Phase 2A 硬门禁**：
+/// a) 16 声源（9.1.6）@ 48 kHz 在 `RenderProfile::adaptive(16)` 下稳态零堆分配、有限立体声输出与 RT CPU 预算（release `< 35%`）；
+/// b) 运行期经 `EngineSwapTx` 热切换声源数 `2 → 16 → 6`（配套音轨与 `source_dsp`，含 index 3 LFE 低通），
+///    验证零 panic、零音频线程分配/释放、等功率交叉淡变无突变/NaN 以及后台垃圾干净回收。
+#[test]
+fn sixteen_source_9_1_6_48khz_zero_alloc_and_count_hotswap() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use rart_core::render::directivity::Directivity;
+    use rart_spatial::{
+        engine_swap_channel, AudioEngine, CrossoverFilter, EarlySpatialMode, HotSwapPayload,
+        MultiSourceEngine, RealtimeControls, RenderProfile, RoomAcousticsCache, Source,
+        SourceDspSpec,
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p2 = RenderProfile::adaptive(2);
+        assert_eq!(p2.early_mode, EarlySpatialMode::PerReflectionHrtf);
+        assert!(!p2.sub_fast_path);
+        let p16 = RenderProfile::adaptive(16);
+        assert_eq!(p16.early_mode, EarlySpatialMode::FoAmbisonics);
+        assert!(p16.sub_fast_path);
+        let p6 = RenderProfile::adaptive(6);
+        assert_eq!(p6.early_mode, EarlySpatialMode::FoAmbisonics);
+        assert!(p6.sub_fast_path);
+    }
+
+    let fs = 48_000.0;
+    let block = 128usize;
+    let bundle = box_bundle();
+    let cache = RoomAcousticsCache::new(&bundle).unwrap();
+    let map = hrtf();
+    let omni = Directivity::omni();
+    // 非全向心形/非对称吸顶指向性，确保 9.1.6 的 6 路顶置通道在构建与渲染中真正走过陡倾指向性路径
+    let ceiling_dir = Directivity::from_json(
+        r#"{
+            "source": "ceiling_cardioid_9_1_6",
+            "az_deg": [-180, -90, 0, 90, 180],
+            "el_deg": [-90, 0, 90],
+            "gains_db": [
+                [[-18,-18,-18,-18,-18,-18],[-12,-12,-12,-12,-12,-12],[-6,-6,-6,-6,-6,-6],[-12,-12,-12,-12,-12,-12],[-18,-18,-18,-18,-18,-18]],
+                [[-15,-15,-15,-15,-15,-15],[-8,-8,-8,-8,-8,-8],[0,0,0,0,0,0],[-5,-5,-5,-5,-5,-5],[-15,-15,-15,-15,-15,-15]],
+                [[-18,-18,-18,-18,-18,-18],[-10,-10,-10,-10,-10,-10],[-4,-4,-4,-4,-4,-4],[-10,-10,-10,-10,-10,-10],[-18,-18,-18,-18,-18,-18]]
+            ]
+        }"#,
+    )
+    .expect("parse ceiling directivity");
+
+    // 2-source stereo layout
+    let scene_2 = Scene {
+        listener: [2.0, 1.5, 1.2],
+        sources: vec![
+            Source { name: "L".into(), pos: [3.2, 2.2, 1.2], gain_db: 0.0 },
+            Source { name: "R".into(), pos: [3.2, 0.8, 1.2], gain_db: 0.0 },
+        ],
+    };
+
+    // 16-source 9.1.6 layout (L, R, C, LFE, Lw, Rw, Ls, Rs, Lrs, Rrs + 6 overhead heights)
+    let scene_16 = Scene {
+        listener: [2.0, 1.5, 1.2],
+        sources: vec![
+            Source { name: "L".into(), pos: [3.2, 2.2, 1.2], gain_db: 0.0 },
+            Source { name: "R".into(), pos: [3.2, 0.8, 1.2], gain_db: 0.0 },
+            Source { name: "C".into(), pos: [3.3, 1.5, 1.2], gain_db: 0.0 },
+            Source { name: "LFE".into(), pos: [3.2, 1.5, 0.35], gain_db: 0.0 },
+            Source { name: "Lw".into(), pos: [2.8, 2.6, 1.2], gain_db: 0.0 },
+            Source { name: "Rw".into(), pos: [2.8, 0.4, 1.2], gain_db: 0.0 },
+            Source { name: "Ls".into(), pos: [2.0, 2.6, 1.2], gain_db: 0.0 },
+            Source { name: "Rs".into(), pos: [2.0, 0.4, 1.2], gain_db: 0.0 },
+            Source { name: "Lrs".into(), pos: [0.8, 2.3, 1.2], gain_db: 0.0 },
+            Source { name: "Rrs".into(), pos: [0.8, 0.7, 1.2], gain_db: 0.0 },
+            Source { name: "Ltf".into(), pos: [2.7, 2.2, 2.25], gain_db: 0.0 },
+            Source { name: "Rtf".into(), pos: [2.7, 0.8, 2.25], gain_db: 0.0 },
+            Source { name: "Ltm".into(), pos: [2.0, 2.2, 2.25], gain_db: 0.0 },
+            Source { name: "Rtm".into(), pos: [2.0, 0.8, 2.25], gain_db: 0.0 },
+            Source { name: "Ltr".into(), pos: [1.3, 2.2, 2.25], gain_db: 0.0 },
+            Source { name: "Rtr".into(), pos: [1.3, 0.8, 2.25], gain_db: 0.0 },
+        ],
+    };
+    assert_eq!(scene_16.sources.len(), 16);
+
+    // 6-source 5.1 layout (L, R, C, LFE, Ls, Rs)
+    let scene_6 = Scene {
+        listener: [2.0, 1.5, 1.2],
+        sources: vec![
+            Source { name: "L".into(), pos: [3.2, 2.2, 1.2], gain_db: 0.0 },
+            Source { name: "R".into(), pos: [3.2, 0.8, 1.2], gain_db: 0.0 },
+            Source { name: "C".into(), pos: [3.3, 1.5, 1.2], gain_db: 0.0 },
+            Source { name: "LFE".into(), pos: [3.2, 1.5, 0.35], gain_db: 0.0 },
+            Source { name: "Ls".into(), pos: [2.0, 2.6, 1.2], gain_db: 0.0 },
+            Source { name: "Rs".into(), pos: [2.0, 0.4, 1.2], gain_db: 0.0 },
+        ],
+    };
+    assert_eq!(scene_6.sources.len(), 6);
+
+    let make_dirs_and_dsp = |n: usize| -> (Vec<(&Directivity, [f64; 3])>, Vec<SourceDspSpec>) {
+        let mut dirs = vec![(&omni, [-1.0, 0.0, 0.0]); n];
+        // 9.1.6 顶置吸顶声道（后 6 路）使用非全向指向性与垂直/陡倾向下朝向
+        if n == 16 {
+            for d in &mut dirs[10..16] {
+                *d = (&ceiling_dir, [0.02, 0.0, -0.9998]);
+            }
+            dirs[12].1 = [0.0, 0.0, -1.0];
+            dirs[13].1 = [0.0, 0.0, -1.0];
+        }
+        let mut dsp = vec![SourceDspSpec::bypass(); n];
+        if n > 3 {
+            dsp[3].crossover = CrossoverFilter::Lr4LowPass(120.0);
+        }
+        (dirs, dsp)
+    };
+    let make_tracks = |n: usize| -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|i| tone_pcm(4800, fs, 160.0 + 70.0 * i as f64))
+            .collect()
+    };
+
+    let (dirs_2, dsp_2) = make_dirs_and_dsp(2);
+    let eng_2 = MultiSourceEngine::new_with_cache_dsp_and_pose(
+        &bundle,
+        &cache,
+        &scene_2,
+        &map,
+        fs,
+        block,
+        &dirs_2,
+        &dsp_2,
+        Quat::IDENTITY,
+    )
+    .expect("build 2-source engine");
+
+    let (mut pose_tx, pose_rx) = pose_channel(1024);
+    let (swap_tx, swap_rx) = engine_swap_channel();
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(0.20, true);
+    let cfg = RealtimeConfig {
+        pose_buffer_us: 3000,
+        max_turn_dps: 800.0,
+        initial_pose: Quat::IDENTITY,
+        gain: 0.20,
+        looping: true,
+        tail_drain_s: 0.0,
+    };
+
+    let mut cb = RealtimeCallback::new_live(
+        AudioEngine::Multi(eng_2),
+        pose_rx,
+        make_tracks(2),
+        cfg,
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        Some(swap_rx),
+    );
+
+    let mut out = vec![0.0f32; block * 2];
+    for _ in 0..4 {
+        cb.fill_interleaved(&mut out, 2);
+    }
+    let mut prev_l = out[(block - 1) * 2];
+    let mut prev_r = out[(block - 1) * 2 + 1];
+
+    // ── Phase B1: 热切换 2 → 16 (9.1.6) ──
+    let (dirs_16, dsp_16) = make_dirs_and_dsp(16);
+    let eng_16 = MultiSourceEngine::new_with_cache_dsp_and_pose(
+        &bundle,
+        &cache,
+        &scene_16,
+        &map,
+        fs,
+        block,
+        &dirs_16,
+        &dsp_16,
+        Quat::IDENTITY,
+    )
+    .expect("build 16-source 9.1.6 engine");
+    assert_eq!(eng_16.profile.early_mode, EarlySpatialMode::FoAmbisonics);
+    assert!(eng_16.profile.sub_fast_path);
+
+    swap_tx.publish(Box::new(HotSwapPayload {
+        engine: AudioEngine::Multi(eng_16),
+        tracks: Some(make_tracks(16)),
+        crossfade_s: 0.030,
+    }));
+
+    reset_tl_alloc_counts();
+    COUNTING.with(|c| c.set(true));
+
+    let mut max_step_2_to_16 = 0.0f32;
+    let mut energy_xfade_1 = 0.0f64;
+    for _ in 0..24 {
+        cb.fill_interleaved(&mut out, 2);
+        for frame in out.chunks_exact(2) {
+            let (l, r) = (frame[0], frame[1]);
+            assert!(l.is_finite() && r.is_finite(), "2→16 淡变出现非有限值");
+            max_step_2_to_16 = max_step_2_to_16.max((l - prev_l).abs()).max((r - prev_r).abs());
+            prev_l = l;
+            prev_r = r;
+            energy_xfade_1 += (l as f64).powi(2) + (r as f64).powi(2);
+        }
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "2→16 热切换回调发生堆分配");
+    assert_eq!(deallocs, 0, "2→16 热切换回调发生堆释放");
+    assert_eq!(stats.swaps_completed.load(Ordering::Relaxed), 1);
+    assert!(energy_xfade_1 > 1e-3, "2→16 淡变输出不应静音");
+    assert!(
+        max_step_2_to_16 < 0.5,
+        "2→16 等功率淡变出现异常突变跳点: max_step={max_step_2_to_16}"
+    );
+    assert!(
+        swap_tx.reclaim_garbage(),
+        "2→16 切换后后台应成功回收旧 2 声源引擎"
+    );
+
+    // ── Phase A: 16 声源 (9.1.6) @ 48 kHz 稳态头追零分配与 RT CPU 门禁 ──
+    for k in 0..120u64 {
+        let _ = pose_tx.try_push(PoseStamp {
+            t_us: (28 + k) * 2667,
+            q: Quat::from_ypr_deg((k as f64) * 0.4, 0.0, 0.0),
+        });
+    }
+
+    let n_blocks = 120usize;
+    let audio_dur_s = (n_blocks * block) as f64 / fs;
+    reset_tl_alloc_counts();
+    let t_steady = Instant::now();
+    COUNTING.with(|c| c.set(true));
+
+    let mut energy_16 = 0.0f64;
+    for _ in 0..n_blocks {
+        cb.fill_interleaved(&mut out, 2);
+        for frame in out.chunks_exact(2) {
+            let (l, r) = (frame[0], frame[1]);
+            assert!(l.is_finite() && r.is_finite(), "16 声源稳态输出出现非有限值");
+            prev_l = l;
+            prev_r = r;
+            energy_16 += (l as f64).powi(2) + (r as f64).powi(2);
+        }
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let cpu_16_pct = t_steady.elapsed().as_secs_f64() / audio_dur_s * 100.0;
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "16 声源稳态回调发生堆分配");
+    assert_eq!(deallocs, 0, "16 声源稳态回调发生堆释放");
+    assert!(energy_16 > 1e-3, "16 声源稳态输出不应静音");
+
+    // ── Phase B2: 热切换 16 → 6 (5.1) ──
+    let (dirs_6, dsp_6) = make_dirs_and_dsp(6);
+    let eng_6 = MultiSourceEngine::new_with_cache_dsp_and_pose(
+        &bundle,
+        &cache,
+        &scene_6,
+        &map,
+        fs,
+        block,
+        &dirs_6,
+        &dsp_6,
+        cb.current_pose(),
+    )
+    .expect("build 6-source 5.1 engine");
+    assert_eq!(eng_6.profile.early_mode, EarlySpatialMode::FoAmbisonics);
+    assert!(eng_6.profile.sub_fast_path);
+
+    swap_tx.publish(Box::new(HotSwapPayload {
+        engine: AudioEngine::Multi(eng_6),
+        tracks: Some(make_tracks(6)),
+        crossfade_s: 0.030,
+    }));
+
+    reset_tl_alloc_counts();
+    COUNTING.with(|c| c.set(true));
+
+    let mut max_step_16_to_6 = 0.0f32;
+    let mut energy_xfade_2 = 0.0f64;
+    for _ in 0..24 {
+        cb.fill_interleaved(&mut out, 2);
+        for frame in out.chunks_exact(2) {
+            let (l, r) = (frame[0], frame[1]);
+            assert!(l.is_finite() && r.is_finite(), "16→6 淡变出现非有限值");
+            max_step_16_to_6 = max_step_16_to_6.max((l - prev_l).abs()).max((r - prev_r).abs());
+            prev_l = l;
+            prev_r = r;
+            energy_xfade_2 += (l as f64).powi(2) + (r as f64).powi(2);
+        }
+    }
+
+    COUNTING.with(|c| c.set(false));
+    let (allocs, deallocs) = tl_alloc_counts();
+    assert_eq!(allocs, 0, "16→6 热切换回调发生堆分配");
+    assert_eq!(deallocs, 0, "16→6 热切换回调发生堆释放");
+    assert_eq!(stats.swaps_completed.load(Ordering::Relaxed), 2);
+    assert!(energy_xfade_2 > 1e-3, "16→6 淡变输出不应静音");
+    assert!(
+        max_step_16_to_6 < 0.5,
+        "16→6 等功率淡变出现异常突变跳点: max_step={max_step_16_to_6}"
+    );
+    assert!(
+        swap_tx.reclaim_garbage(),
+        "16→6 切换后后台应成功回收旧 16 声源引擎"
+    );
+
+    println!(
+        "16-source (9.1.6) 48 kHz RT CPU={cpu_16_pct:.2}% (budget < 35%) | max_step 2→16={max_step_2_to_16:.4}, 16→6={max_step_16_to_6:.4}"
+    );
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            cpu_16_pct < 35.0,
+            "16 声源 (9.1.6) 48 kHz RT CPU 超标: {cpu_16_pct:.2}% >= 35%"
         );
     }
 }

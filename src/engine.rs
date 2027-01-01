@@ -340,7 +340,7 @@ impl BinauralEngine {
 }
 
 struct SideCacheState {
-    /// 按声源精确位坐标 `[x, y, z]` 缓存对应 `SideAnalyzer`（最多保留 32 组，LRU 淘汰）。
+    /// 按声源精确位坐标 `[x, y, z]` 缓存对应 `SideAnalyzer`（最多保留 64 组，LRU 淘汰）。
     entries: Vec<([u64; 3], std::sync::Arc<early::SideAnalyzer>)>,
     hits: usize,
     misses: usize,
@@ -480,7 +480,7 @@ impl RoomAcousticsCache {
         dst: [f64; 3],
         opts: &EarlyOpts,
     ) -> Vec<EarlyTap> {
-        const MAX_ENTRIES: usize = 32;
+        const MAX_ENTRIES: usize = 64;
         let key = pos_cache_key(src_pos);
         let cached = {
             let mut st = self.side_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1978,4 +1978,99 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 { let d = sub(a, b); (d[0] * d[0] + d[1
 fn unit(a: [f64; 3]) -> [f64; 3] {
     let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
     if n < 1e-12 { [1.0, 0.0, 0.0] } else { [a[0] / n, a[1] / n, a[2] / n] }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use std::collections::BTreeMap;
+
+    use rart_core::bundle::{
+        Bundle, Geometry, Manifest, Material, Materials, Poles, Topology, FORMAT_VERSION,
+    };
+
+    use super::*;
+
+    fn box_bundle_for_cache() -> Bundle {
+        let (x, y, z) = (4.0f32, 3.0f32, 2.5f32);
+        let v = [
+            0.0, 0.0, 0.0, x, 0.0, 0.0, x, y, 0.0, 0.0, y, 0.0,
+            0.0, 0.0, z, x, 0.0, z, x, y, z, 0.0, y, z,
+        ];
+        let mut tri: Vec<u32> = vec![
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+            0, 4, 5, 0, 5, 1,
+            3, 2, 6, 3, 6, 7,
+            0, 3, 7, 0, 7, 4,
+            1, 5, 6, 1, 6, 2,
+        ];
+        for c in tri.chunks_exact_mut(3) {
+            c.swap(1, 2);
+        }
+        let mut materials = BTreeMap::new();
+        materials.insert(
+            "wall".to_string(),
+            Material {
+                absorption: vec![0.15, 0.15, 0.2, 0.25, 0.3, 0.35],
+                scattering: vec![0.1; 6],
+                transmission_loss: vec![],
+            },
+        );
+        Bundle {
+            manifest: Manifest {
+                version: FORMAT_VERSION,
+                created_at: "test".into(),
+                generator: "cache_tests".into(),
+                files: Default::default(),
+                recipe: Default::default(),
+            },
+            geometry: Geometry {
+                vertices: v.to_vec(),
+                triangles: tri,
+                normals: vec![0.0; 12 * 3],
+                patch_ids: vec![0; 12],
+                material_ids: vec![0; 12],
+            },
+            materials: Materials {
+                band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+                materials,
+            },
+            poles: Poles {
+                modes: vec![],
+                modes_per_band: Default::default(),
+                band_summary: Vec::new(),
+                paths: None,
+            },
+            kernels: None,
+            fem_modes: None,
+            topology: Topology {
+                open_edges: 0,
+                nonmanifold_edges: 0,
+                degenerate_triangles: 0,
+                surface_m2: 2.0 * (x as f64 * y as f64 + y as f64 * z as f64 + x as f64 * z as f64),
+                volume_m3: x as f64 * y as f64 * z as f64,
+                normals_inward: true,
+                mean_absorption: vec![0.2; 6],
+            },
+        }
+    }
+
+    #[test]
+    fn side_cache_retains_64_positions_without_eviction() {
+        let cache = RoomAcousticsCache::new(&box_bundle_for_cache()).unwrap();
+        let opts = EarlyOpts::default();
+        let dst = [2.0, 1.5, 1.2];
+        // Insert 64 distinct source positions (would evict 32 under the old 32-entry cap)
+        for i in 0..64usize {
+            let pos = [0.5 + (i as f64) * 0.04, 1.5, 1.2];
+            let _ = cache.first_order_cached(pos, dst, &opts);
+        }
+        assert_eq!(cache.side_cache_stats(), (0, 64));
+        // Revisiting all 64 positions must be 100% cache hits
+        for i in 0..64usize {
+            let pos = [0.5 + (i as f64) * 0.04, 1.5, 1.2];
+            let _ = cache.first_order_cached(pos, dst, &opts);
+        }
+        assert_eq!(cache.side_cache_stats(), (64, 64));
+    }
 }

@@ -608,7 +608,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -715,7 +715,7 @@ dependencies = [
 [[package]]
 name = "rart-core"
 version = "0.1.0"
-source = "git+https://github.com/tk166/rart-core.git?branch=main#959e79a49d8f8d3f3252be591e79308e125b93bc"
+source = "git+https://github.com/tk166/rart-core.git?branch=main#9993530843deb131b772b96515fd840c290a3f60"
 dependencies = [
  "geo",
  "serde",

@@ -91,6 +91,8 @@ pub struct SceneRebuildWorker {
     stop: Arc<AtomicBool>,
     rebuilds_completed: Arc<AtomicU64>,
     last_rebuild_us: Arc<AtomicU64>,
+    side_cache_hits: Arc<AtomicU64>,
+    side_cache_misses: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     join: Option<JoinHandle<()>>,
 }
@@ -197,6 +199,10 @@ impl SceneRebuildWorker {
         let last_rebuild_us = Arc::new(AtomicU64::new(0));
         #[cfg(not(target_arch = "wasm32"))]
         let last_rebuild_w = Arc::clone(&last_rebuild_us);
+        let side_cache_hits = Arc::new(AtomicU64::new(0));
+        let side_cache_hits_w = Arc::clone(&side_cache_hits);
+        let side_cache_misses = Arc::new(AtomicU64::new(0));
+        let side_cache_misses_w = Arc::clone(&side_cache_misses);
         let last_error = Arc::new(Mutex::new(None));
         let last_err_w = Arc::clone(&last_error);
 
@@ -215,6 +221,8 @@ impl SceneRebuildWorker {
                 rebuilds_w,
                 #[cfg(not(target_arch = "wasm32"))]
                 last_rebuild_w,
+                side_cache_hits_w,
+                side_cache_misses_w,
                 last_err_w,
                 atomic_pose,
                 profile,
@@ -226,6 +234,8 @@ impl SceneRebuildWorker {
             stop,
             rebuilds_completed,
             last_rebuild_us,
+            side_cache_hits,
+            side_cache_misses,
             last_error,
             join: Some(join),
         }
@@ -244,6 +254,14 @@ impl SceneRebuildWorker {
 
     pub fn last_rebuild_us(&self) -> u64 {
         self.last_rebuild_us.load(Ordering::Acquire)
+    }
+
+    /// 返回后台房间缓存按声源坐标索引的 `SideAnalyzer` 累计 `(hits, misses)` 快照。
+    pub fn side_cache_stats(&self) -> (u64, u64) {
+        (
+            self.side_cache_hits.load(Ordering::Acquire),
+            self.side_cache_misses.load(Ordering::Acquire),
+        )
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -279,6 +297,8 @@ fn worker_loop(
     rebuilds_completed: Arc<AtomicU64>,
     #[cfg(not(target_arch = "wasm32"))]
     last_rebuild_us: Arc<AtomicU64>,
+    side_cache_hits: Arc<AtomicU64>,
+    side_cache_misses: Arc<AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     atomic_pose: Option<Arc<AtomicPose>>,
     explicit_profile: Option<RenderProfile>,
@@ -402,12 +422,22 @@ fn worker_loop(
                     crossfade_s,
                 });
                 swap_tx.publish(payload);
+                if let Some(ref cache) = room_cache {
+                    let (hits, misses) = cache.side_cache_stats();
+                    side_cache_hits.store(hits as u64, Ordering::Release);
+                    side_cache_misses.store(misses as u64, Ordering::Release);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 last_rebuild_us.store(t_rebuild.elapsed().as_micros() as u64, Ordering::Release);
                 rebuilds_completed.fetch_add(1, Ordering::Release);
                 set_err(&last_error, None);
             }
             Err(e) => {
+                if let Some(ref cache) = room_cache {
+                    let (hits, misses) = cache.side_cache_stats();
+                    side_cache_hits.store(hits as u64, Ordering::Release);
+                    side_cache_misses.store(misses as u64, Ordering::Release);
+                }
                 set_err(&last_error, Some(e));
             }
         }
@@ -1327,6 +1357,11 @@ pub mod live {
             self.rebuild_worker.last_rebuild_us() as f64 * 1e-3
         }
 
+        /// 返回后台房间缓存按声源坐标索引的 `SideAnalyzer` 累计 `(hits, misses)` 快照。
+        pub fn side_cache_stats(&self) -> (u64, u64) {
+            self.rebuild_worker.side_cache_stats()
+        }
+
         pub fn channels(&self) -> usize {
             self.channels
         }
@@ -1578,5 +1613,151 @@ pub mod live {
             .expect("should recover cleanly from External fallback back to OpenTrackUdp");
             ctrl.shutdown();
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod worker_tests {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use rart_core::bundle::{
+        Bundle, Geometry, Manifest, Material, Materials, Poles, Topology, FORMAT_VERSION,
+    };
+
+    use super::*;
+    use crate::realtime::engine_swap_channel;
+    use crate::scene::Source;
+
+    fn test_box_bundle() -> Bundle {
+        let (x, y, z) = (4.0f32, 3.0f32, 2.5f32);
+        let v = [
+            0.0, 0.0, 0.0, x, 0.0, 0.0, x, y, 0.0, 0.0, y, 0.0,
+            0.0, 0.0, z, x, 0.0, z, x, y, z, 0.0, y, z,
+        ];
+        let mut tri: Vec<u32> = vec![
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+            0, 4, 5, 0, 5, 1,
+            3, 2, 6, 3, 6, 7,
+            0, 3, 7, 0, 7, 4,
+            1, 5, 6, 1, 6, 2,
+        ];
+        for c in tri.chunks_exact_mut(3) {
+            c.swap(1, 2);
+        }
+        let mut materials = BTreeMap::new();
+        materials.insert(
+            "wall".to_string(),
+            Material {
+                absorption: vec![0.15, 0.15, 0.2, 0.25, 0.3, 0.35],
+                scattering: vec![0.1; 6],
+                transmission_loss: vec![],
+            },
+        );
+        Bundle {
+            manifest: Manifest {
+                version: FORMAT_VERSION,
+                created_at: "test".into(),
+                generator: "session_worker_tests".into(),
+                files: Default::default(),
+                recipe: Default::default(),
+            },
+            geometry: Geometry {
+                vertices: v.to_vec(),
+                triangles: tri,
+                normals: vec![0.0; 12 * 3],
+                patch_ids: vec![0; 12],
+                material_ids: vec![0; 12],
+            },
+            materials: Materials {
+                band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+                materials,
+            },
+            poles: Poles {
+                modes: vec![],
+                modes_per_band: Default::default(),
+                band_summary: Vec::new(),
+                paths: None,
+            },
+            kernels: None,
+            fem_modes: None,
+            topology: Topology {
+                open_edges: 0,
+                nonmanifold_edges: 0,
+                degenerate_triangles: 0,
+                surface_m2: 2.0 * (x as f64 * y as f64 + y as f64 * z as f64 + x as f64 * z as f64),
+                volume_m3: x as f64 * y as f64 * z as f64,
+                normals_inward: true,
+                mean_absorption: vec![0.2; 6],
+            },
+        }
+    }
+
+    fn wait_rebuilds(worker: &SceneRebuildWorker, want: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.rebuilds_completed() < want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            worker.rebuilds_completed(),
+            want,
+            "timeout waiting for rebuild {want}, last_error={:?}",
+            worker.last_error()
+        );
+    }
+
+    #[test]
+    fn rebuild_worker_exposes_side_cache_stats_across_moves_and_drags() {
+        let bundle = Arc::new(test_box_bundle());
+        let hrtf = Arc::new(
+            Map::parse(include_bytes!("../tests/assets/sadie2_d1_az30_el15.sahrf"))
+                .expect("HRTF fixture"),
+        );
+        let scene0 = Scene {
+            listener: [2.0, 1.5, 1.2],
+            sources: vec![
+                Source { name: "L".into(), pos: [3.0, 2.2, 1.2], gain_db: 0.0 },
+                Source { name: "R".into(), pos: [3.0, 0.8, 1.2], gain_db: 0.0 },
+            ],
+        };
+        let (swap_tx, _swap_rx) = engine_swap_channel();
+        let mut worker = SceneRebuildWorker::spawn(
+            bundle,
+            hrtf,
+            scene0.clone(),
+            vec![],
+            48_000.0,
+            128,
+            swap_tx,
+        );
+        assert_eq!(worker.side_cache_stats(), (0, 0));
+
+        // 1) 首次重建：2 声源全部未命中缓存 → (0, 2)
+        worker
+            .request(SceneUpdateRequest::scene_only(scene0.clone(), None))
+            .unwrap();
+        wait_rebuilds(&worker, 1);
+        assert_eq!(worker.side_cache_stats(), (0, 2));
+
+        // 2) 仅移动听者：2 声源全部命中缓存 → (2, 2)
+        let mut scene1 = scene0.clone();
+        scene1.listener = [1.8, 1.6, 1.2];
+        worker
+            .request(SceneUpdateRequest::scene_only(scene1, None))
+            .unwrap();
+        wait_rebuilds(&worker, 2);
+        assert_eq!(worker.side_cache_stats(), (2, 2));
+
+        // 3) 仅拖动右声源：左声源命中 (+1 hit)，右声源重算 (+1 miss) → (3, 3)
+        let mut scene2 = scene0;
+        scene2.sources[1].pos = [3.0, 0.6, 1.3];
+        worker
+            .request(SceneUpdateRequest::scene_only(scene2, None))
+            .unwrap();
+        wait_rebuilds(&worker, 3);
+        assert_eq!(worker.side_cache_stats(), (3, 3));
+
+        worker.shutdown();
     }
 }
